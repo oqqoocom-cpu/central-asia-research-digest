@@ -139,9 +139,6 @@ class RuntimeSettings:
             "AppleWebKit/537.36 Chrome/127 Safari/537.36 "
             "CentralAsiaResearchDigest/2.0"
         )
-        if crossref_mailto:
-            default_agent += " (mailto:" + crossref_mailto + ")"
-
         return cls(
             run_date=_date(str(date_text) if date_text else None),
             output_dir=output_dir,

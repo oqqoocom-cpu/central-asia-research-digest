@@ -13,6 +13,7 @@ import requests
 
 
 RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
+MAX_INLINE_RETRY_WAIT = 8.0
 
 
 def retry_after_seconds(value: str | None, *, now: dt.datetime | None = None) -> float | None:
@@ -39,6 +40,7 @@ class PoliteHttpClient:
         self._lock = threading.Lock()
         self._host_locks: dict[str, threading.Lock] = {}
         self._next_allowed: dict[str, float] = {}
+        self._cooldown_until: dict[str, float] = {}
 
     def _session(self) -> requests.Session:
         session = getattr(self._local, "session", None)
@@ -57,7 +59,11 @@ class PoliteHttpClient:
     def _wait_for_host(self, host: str) -> None:
         lock = self._host_lock(host)
         with lock:
-            wait_for = self._next_allowed.get(host, 0.0) - time.monotonic()
+            cooldown = self._cooldown_until.get(host, 0.0) - time.monotonic()
+            if cooldown > MAX_INLINE_RETRY_WAIT:
+                raise requests.exceptions.RetryError('HTTP host cooldown: ' + host)
+            wait_for = max(self._next_allowed.get(host, 0.0),
+                           self._cooldown_until.get(host, 0.0)) - time.monotonic()
             if wait_for > 0:
                 time.sleep(wait_for)
             self._next_allowed[host] = time.monotonic() + self.settings.min_host_interval
@@ -93,12 +99,20 @@ class PoliteHttpClient:
                     raise
                 time.sleep(min(4.0, 0.75 * (2**attempt)))
                 continue
-            if response.status_code not in RETRYABLE_STATUS_CODES or attempt >= retries:
+            if response.status_code not in RETRYABLE_STATUS_CODES:
                 return response
             delay = retry_after_seconds(response.headers.get("Retry-After"))
             if delay is None:
                 delay = min(8.0, 1.0 * (2**attempt))
-            time.sleep(min(30.0, max(0.25, delay)))
+            with self._host_lock(host):
+                self._cooldown_until[host] = max(
+                    self._cooldown_until.get(host, 0.0), time.monotonic() + delay,
+                )
+            # Preserve the full deadline even on the last permitted attempt.
+            # Long server waits defer this host instead of stalling every task.
+            if attempt >= retries or delay > MAX_INLINE_RETRY_WAIT:
+                return response
+            response.close()
         if last_error:
             raise last_error
         raise RuntimeError("HTTP request failed without a response")

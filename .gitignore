@@ -28,6 +28,7 @@ rescreen_audit_*.json
 *.tmp
 
 # Generated editions and internal working files
+工作总结/
 一人实验室架构设计.md
 archive/
 00_今日入口.md
@@ -49,6 +50,8 @@ wait_err.log
 # One-off migration, patch and diagnostic scripts. Keep the maintained test.
 _*.py
 !_test_source_diversity.py
+# Package modules are maintained code even when the name starts with "_".
+!digest_core/*.py
 _*.txt
 _*.json
 AGENTS.md

@@ -26,8 +26,20 @@ try:
 except ImportError:
     sys.exit('requests + beautifulsoup4 not installed')
 
-from digest_core.extraction import excerpt, extract_main_text, extract_pdf_text
-from digest_core.http_client import PoliteHttpClient
+from digest_core.extraction import (
+    abstract_after_front_matter,
+    excerpt,
+    extract_main_text,
+    extract_pdf_text,
+    looks_like_journal_front_matter,
+)
+from digest_core.http_client import PoliteHttpClient, retry_after_seconds, MAX_INLINE_RETRY_WAIT
+from digest_core.osce_academy import policy_brief_cards
+from digest_core.research_text import (
+    mechanism_reading_evidence,
+    normalize_research_translation,
+    research_abstract_excerpt,
+)
 from digest_core.runtime import RuntimeSettings
 from digest_core.state import atomic_write_json, atomic_write_text
 
@@ -38,7 +50,7 @@ import urllib3
 from urllib.parse import urljoin
 warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
 
-PIPELINE_VERSION = '2.2.0'
+PIPELINE_VERSION = '2.2.2'
 GITHUB_REPOSITORY_URL = 'https://github.com/oqqoocom-cpu/central-asia-research-digest'
 RUNTIME = RuntimeSettings.from_process()
 if not RUNTIME.verify_tls:
@@ -69,6 +81,7 @@ SINO_WATCH_LEAD_POOL_FILE = OUT_DIR / f'Sino_CentralAsia_LeadPool_{TODAY}.md'
 SINO_WATCH_LEAD_POOL_JSON_FILE = OUT_DIR / f'sino_central_asia_lead_pool_{TODAY}.json'
 SINO_WATCH_LEAD_HISTORY_FILE = OUT_DIR / 'sino_central_asia_lead_history.json'
 MAX_TRANSLATIONS_PER_RUN = 180 if RUNTIME.translation_enabled else 0
+TRANSLATION_NETWORK_ALLOWED = not (RUNTIME.rescreen or RUNTIME.replay)
 MAX_TRANSLATION_SECONDS_PER_RUN = 60
 SOURCE_MAINTENANCE_MAX_PROBES = 6
 SOURCE_MAINTENANCE_SKIP_INTERVAL_DAYS = 7
@@ -166,6 +179,7 @@ RESEARCH_TOPIC_PRIORITIES = [
             'public administration', 'decentralization', 'local government', 'governance',
             'human rights', 'political rights', 'civil liberties', 'rule of law',
             'media freedom', 'press freedom',
+            'informal institutions', 'informal governance', 'mahalla',
             '改革', '宪法', '选举', '议会', '司法', '威权', '精英政治', '政治转型',
             '公务员制度', '公共行政', '地方政府', '治理',
             'реформ', 'конституц', 'выбор', 'парламент', 'судебн', 'авторитар',
@@ -228,6 +242,10 @@ RESEARCH_TOPIC_PRIORITIES = [
             'migration', 'labor migration', 'remittance', 'diaspora',
             'demographic', 'census', 'education', 'language policy',
             'women', 'youth', 'poverty', 'inequality',
+            'mahalla', 'kinship', 'lineage', 'historical memory',
+            'national identity', 'civic activism', 'islamic civil society',
+            '非正式制度', '马哈拉', '亲缘网络', '历史记忆', '身份认同',
+            'махалл', 'родствен', 'историческая память',
             '劳务移民', '移民', '侨汇', '人口', '普查', '教育',
             '语言政策', '女性', '青年', '贫困', '不平等',
             'миграц', 'денежн', 'перевод', 'перепис', 'образован',
@@ -545,9 +563,19 @@ def replay_saved_render():
 
 
 def rescreen_saved_selection():
+    global TRANSLATION_NETWORK_ALLOWED
+    previous = TRANSLATION_NETWORK_ALLOWED
+    TRANSLATION_NETWORK_ALLOWED = False
+    try:
+        _rescreen_saved_selection()
+    finally:
+        TRANSLATION_NETWORK_ALLOWED = previous
+
+
+def _rescreen_saved_selection():
     global TRANSLATE_CACHE
     TRANSLATE_CACHE = load_translation_cache()
-    cached_items = load_daily_selection_cache()
+    cached_items = load_daily_selection_cache(allow_pipeline_mismatch=True)
     summary_mismatch_cleared = 0
     for item in cached_items:
         if summary_context_mismatch(item.get('title', ''), item.get('summary', '')):
@@ -564,6 +592,7 @@ def rescreen_saved_selection():
         and not is_institute_soft_content(item)
         and is_research_grade_public_item(item)
     ]
+    public_items.sort(key=research_selection_sort_key)
     public_items, same_run_skipped, _ = drop_history_duplicate_items(public_items, set())
     public_items = diversify_ranked_items(
         public_items,
@@ -606,9 +635,9 @@ def rescreen_saved_selection():
         'cross_day_skipped': cross_day_skipped,
         'same_run_skipped': same_run_skipped,
         'summary_mismatch_cleared': summary_mismatch_cleared,
+        'items': [selection_audit_item(item, rank) for rank, item in enumerate(published_items, start=1)],
         'note': '本文件仅记录离线重筛结果，不覆盖正常联网运行的选择审计、历史去重和当日候选缓存。',
     })
-    save_translation_cache()
     print('Rescreened saved same-day selection without network access: ' + str(OUTPUT_FILE))
     print('Retained public items: ' + str(len(published_items)))
 
@@ -693,6 +722,7 @@ def selection_audit_item(item, rank):
         'published': clean_text(item.get('published', '')),
         'publication_year': item.get('publication_year'),
         'date_precision': clean_text(item.get('date_precision', '')),
+        'publication_authors': clean_text(item.get('publication_authors', '')),
         'source_type': clean_text(item.get('source_type', '')),
         'source_tier': int(item.get('source_tier', 3) or 3),
         'access_status': clean_text(item.get('access_status', 'unknown')),
@@ -716,6 +746,7 @@ def selection_audit_item(item, rank):
         'academic_authors': list(item.get('academic_authors', []) or []),
         'same_day_anchor': bool(item.get('same_day_anchor')),
         'quality_evidence': selection_quality_evidence(item),
+        'mechanism_reading': mechanism_reading_for_item(item),
     }
 
 
@@ -1113,6 +1144,10 @@ def parse_date_text(text):
 
 def parse_item_published_date(item):
     published = clean_text(item.get('published', ''))
+    if clean_text(item.get('date_precision', '')).lower() == 'month':
+        month_match = re.fullmatch(r'(20\d{2})-(0[1-9]|1[0-2])', published)
+        # Compare from the earliest possible day; never render an invented day.
+        return safe_date(*month_match.groups(), 1) if month_match else None
     if published:
         try:
             return datetime.datetime.fromisoformat(published.replace('Z', '+00:00')).date()
@@ -1168,9 +1203,18 @@ def publication_year_from_url(url):
     year = int(matches[-1])
     return year if 2000 <= year <= TODAY.year + 1 else None
 
-def detect_lang(text):
+def detect_lang(text, language_hint=''):
     if re.search(r'[\u4e00-\u9fff]', text or ''):
         return 'zh'
+    hints = set((language_hint or '').lower().split('/')) & {'en', 'ru', 'kk', 'ky', 'uz', 'tg', 'tk', 'tr', 'fa'}
+    if len(hints) == 1:
+        return next(iter(hints))
+    # Tajik shares ҳ/қ with Uzbek; its distinct letters and common words must
+    # be checked first. Mixed source labels are constraints, never API codes.
+    if re.search(r'[ҶҷӢӣӮӯ]|\b(?:дар|марзи|молҳо|ҳосили|сокинон)\b', text or '', re.I):
+        return 'tg'
+    if 'ky' in hints and re.search(r'[ҢңӨөҮү]', text or ''):
+        return 'ky'
     if re.search(r'\b(o[ʻ’\'`]?zbekiston|toshkent|qarshi|islohot|qonun|vazir|prezidenti)\b', text or '', re.IGNORECASE):
         return 'uz'
     if re.search(r'[ЎўҲҳ]', text or ''):
@@ -1309,6 +1353,17 @@ def looks_translated(text, original):
         return False
     if looks_like_source_mixture(text, original):
         return False
+    # Transliteration can contain no original-script tokens at all. Preserve
+    # acronyms and names, but reject runs of untranslated sentence words.
+    for run in re.findall(r'[A-Za-z]+(?:[ \t]+[A-Za-z]+){3,}', text):
+        if sum(word[0].islower() for word in run.split()) >= 2:
+            return False
+    if len(re.findall(r'[\u0400-\u04ff]', text)) >= 12:
+        return False
+    if (re.search(r'в\s+(?:три|3)\s+раза', original_lowered)
+            and re.search(r'урез|сократ|сниз', original_lowered)
+            and re.search(r'(?:三|3)次', text)):
+        return False
     if violates_country_translation_sanity(text, original):
         return False
     if 'төраға' in original_lowered and '椅子' in text:
@@ -1328,7 +1383,7 @@ def translation_budget_exhausted():
         return False
     return (time.monotonic() - TRANSLATION_STARTED_AT) >= MAX_TRANSLATION_SECONDS_PER_RUN
 
-def translate_text(text, target_lang='zh-cn'):
+def translate_text(text, target_lang='zh-cn', source_lang=''):
     global TRANSLATE_CALLS, TRANSLATION_STARTED_AT
     text = clean_text(text)
     if not text or len(text.strip()) == 0:
@@ -1336,7 +1391,7 @@ def translate_text(text, target_lang='zh-cn'):
     manual_translation = manual_translation_override(text)
     if manual_translation:
         return manual_translation
-    source_lang = detect_lang(text)
+    source_lang = detect_lang(text, source_lang)
     if source_lang == 'zh':
         return text
     cache_key = source_lang + '|' + text.strip()
@@ -1344,7 +1399,10 @@ def translate_text(text, target_lang='zh-cn'):
         cached_translation = TRANSLATE_CACHE[cache_key]
         if looks_translated(cached_translation, text):
             return cached_translation
-        TRANSLATE_CACHE.pop(cache_key, None)
+        if TRANSLATION_NETWORK_ALLOWED:
+            TRANSLATE_CACHE.pop(cache_key, None)
+    if not TRANSLATION_NETWORK_ALLOWED:
+        return text
     if TRANSLATION_STARTED_AT is None:
         TRANSLATION_STARTED_AT = time.monotonic()
     if translation_budget_exhausted():
@@ -1379,6 +1437,7 @@ def translate_text(text, target_lang='zh-cn'):
         })
         url = 'https://translate.googleapis.com/translate_a/single?' + params
         req = urllib.request.Request(url, data=None, headers={'User-Agent': 'Mozilla/5.0'})
+        TRANSLATE_CALLS += 1
         time.sleep(0.1)
         with urllib.request.urlopen(req, timeout=5) as response:
             data = response.read().decode('utf-8')
@@ -1393,9 +1452,10 @@ def translate_text(text, target_lang='zh-cn'):
     if translation_budget_exhausted():
         return text
     try:
-        source = source_lang if source_lang in {'ru', 'kk', 'uz', 'tr'} else 'en'
+        source = source_lang
         url = 'https://lingva.ml/api/v1/' + source + '/zh/' + urllib.parse.quote(text)
         req = urllib.request.Request(url, data=None, headers={'User-Agent': 'Mozilla/5.0'})
+        TRANSLATE_CALLS += 1
         time.sleep(0.1)
         with urllib.request.urlopen(req, timeout=5) as response:
             data = response.read().decode('utf-8')
@@ -1879,6 +1939,8 @@ PDF_REPORT_SOURCES = {
 # and discover their dated documents through targeted queries instead of
 # producing a daily hard-fetch warning for a page that cannot be read.
 REPORT_DISCOVERY_ONLY_SOURCES = {
+    # 2026-12-03: repeated HTTP 403 throughout the 30-day audit window.
+    'ADB Publications', 'Ifri Papers Central Asia', 'GMF Central Asia Publications',
     'EDB Reports',
     'OECD Eurasia Publications',
     'UNDP Europe and Central Asia Publications',
@@ -2042,8 +2104,9 @@ INSTITUTION_ADAPTER_CONFIG = {
         'sitemap_max_documents': 20,
     },
     'OSCE Academy Policy Briefs': {
-        'selectors': ['article a[href]', 'a[href*="/publication"]'],
-        'allowed_paths': ['/research-publications/', '/publication'],
+        'card_parser': 'osce_policy_briefs',
+        'selectors': ['article .entry-content a[href$=".pdf"]'],
+        'allowed_paths': ['/wp-content/uploads/', '/upload/file/'],
         'exclude_terms': ['event', 'webinar', 'podcast', 'training'],
     },
     'EUCAM Research Publications': {
@@ -2322,11 +2385,11 @@ ACADEMIC_QUERIES = [
     'Central Asia political economy governance state capacity',
     'Central Asia military security border Afghanistan',
     'Central Asia Russia China foreign policy relations',
-    'Central Asia water climate energy transition',
+    'Central Asia water allocation land tenure climate governance',
     'Middle Corridor Caspian transport logistics',
     'Central Asia labor migration remittances society',
-    'Kazakhstan Uzbekistan reform institutions political economy',
-    'Kyrgyzstan Tajikistan Turkmenistan politics economy governance',
+    'Central Asia fiscal industrial policy labor institutions implementation',
+    'Central Asia education language informal institutions historical memory',
 ]
 
 # Crossref verifies and completes metadata for a compact set of the most
@@ -2346,12 +2409,12 @@ ACADEMIC_DAILY_TASK_COUNT = len(ACADEMIC_QUERIES) + 2
 # Used only when the normal daily edition would otherwise be empty. These are
 # not a rolling recap: they search for durable, previously unseen scholarship.
 DURABLE_ACADEMIC_BACKFILL_QUERIES = [
-    'Central Asia political economy state capacity',
-    'Central Asia governance constitutional reform',
+    'Central Asia political economy fiscal industrial policy implementation',
     'Central Asia military security border governance',
-    'Central Asia Russia China foreign policy',
-    'Kazakhstan Uzbekistan economic reform institutions',
-    'Central Asia labor migration social policy',
+    'Uzbekistan mahalla informal governance',
+    'Kyrgyzstan civil society identity social structure',
+    'Tajikistan local governance migration household',
+    'Turkmenistan historical memory informal economy',
 ]
 
 DEEP_DISCOVERY_QUERIES = [
@@ -2364,10 +2427,10 @@ DEEP_DISCOVERY_QUERIES = [
     'site:freedomhouse.org/country Central Asia freedom world country report',
     'site:hrw.org/world-report country chapters Central Asia',
     'Central Asia political economy state capacity analysis report',
-    'Central Asia governance authoritarianism elite politics analysis',
-    'Kazakhstan Uzbekistan constitutional reform political analysis',
-    'Central Asia public finance banking inflation debt analysis',
-    'Central Asia industrial policy state-owned enterprises analysis',
+    'Central Asia ("central-local" OR "regional elites" OR patronage) (research OR analysis OR report)',
+    'Kazakhstan (zhuz OR "informal institutions" OR "local governance") (research OR analysis OR report)',
+    'Central Asia (fiscal OR "credit allocation" OR taxation) (institutions OR governance) (analysis OR report)',
+    'Central Asia ("industrial policy" OR "state-owned enterprises" OR "labor relations") (institutions OR implementation) (analysis OR report)',
     'Central Asia military defense armed forces analysis report',
     'Central Asia security sector reform border security analysis',
     'Central Asia military procurement defense policy analysis',
@@ -2380,17 +2443,17 @@ DEEP_DISCOVERY_QUERIES = [
     'site:chathamhouse.org Central Asia political economy security',
     'site:csis.org Central Asia security political economy',
     'Central Asia policy brief infrastructure energy water',
-    'Kazakhstan Uzbekistan Kyrgyzstan Tajikistan Turkmenistan analysis',
+    'Uzbekistan (mahalla OR "informal institutions" OR "local governance") (research OR analysis OR report)',
     'Middle Corridor Central Asia analysis report',
     'Central Asia critical minerals energy transition analysis',
-    'Central Asia water climate governance report',
+    'Central Asia ("water allocation" OR "land tenure" OR irrigation) (institutions OR governance) (analysis OR report)',
     'China Central Asia influence analysis think tank',
     'Russia Central Asia relations analysis report',
     'Central Asia labor migration remittances analysis',
     'Afghanistan Central Asia connectivity analysis',
-    'Central Asia policy brief think tank',
-    'Central Asia working paper governance migration water',
-    'Central Asia special report critical minerals water transport',
+    'Kyrgyzstan ("north-south" OR "regional elites" OR "civic activism") (research OR analysis OR report)',
+    'Tajikistan ("local governance" OR "regional elites" OR "migrant households") (research OR analysis OR report)',
+    'Central Asia (education OR "language policy" OR "historical memory") (institutions OR identity) (research OR analysis OR report)',
     'C5+1 Central Asia analysis policy brief',
     'EU Central Asia strategy analysis policy brief',
     'China-Central Asia infrastructure policy brief',
@@ -2401,7 +2464,7 @@ DEEP_DISCOVERY_QUERIES = [
     'Uzbekistan water governance policy brief',
     'Kyrgyzstan remittances migration analysis report',
     'Tajikistan hydropower water security analysis',
-    'Turkmenistan gas exports analysis',
+    'Turkmenistan ("informal economy" OR "resource distribution" OR "state capacity") (research OR analysis OR report)',
     'site:fpri.org Central Asia analysis',
     'site:centralasiaprogram.org Central Asia policy brief',
     'site:osce-academy.net Central Asia policy brief',
@@ -2412,7 +2475,7 @@ DEEP_DISCOVERY_QUERIES = [
     'site:intellinews.com Central Asia analysis',
     'site:iwpr.net Central Asia analysis',
     'site:theconversation.com Central Asia Kazakhstan Uzbekistan analysis',
-    'site:ifri.org Central Asia policy brief',
+    'site:adb.org/publications Kazakhstan Uzbekistan Kyrgyzstan Tajikistan Turkmenistan report',
     'site:carnegieendowment.org/regions/russia-eurasia Central Asia commentary analysis',
     'site:csis.org/analysis Central Asia',
     'site:osw.waw.pl/en/publikacje Central Asia analysis',
@@ -2442,7 +2505,7 @@ DEEP_DISCOVERY_QUERIES = [
     'site:ispionline.it Central Asia analysis',
     'site:iai.it Central Asia analysis',
     'site:osw.waw.pl Central Asia analysis report',
-    'site:eucentralasia.eu Central Asia policy brief',
+    'Turkmenistan ("historical memory" OR "national identity" OR "informal economy") (research OR analysis OR report)',
     'site:swp-berlin.org Central Asia analysis',
     'site:clingendael.org Central Asia report',
     'site:iss.europa.eu Central Asia policy',
@@ -2481,7 +2544,7 @@ DEEP_DISCOVERY_QUERIES = [
     'IOM Central Asia report migration',
     'UNODC Central Asia report governance trafficking',
     'site:cacianalyst.org Central Asia analysis',
-    'site:ifri.org Central Asia paper',
+    'site:gmfus.org Central Asia Kazakhstan Uzbekistan analysis',
     # P1 2026-07-18: Doubao gap sources + expert authors (discovery only; still depth-gated)
     'site:intellinews.com Central Asia OR Kazakhstan OR Uzbekistan analysis',
     'site:iea.org Central Asia energy OR Kazakhstan OR Uzbekistan',
@@ -2718,12 +2781,28 @@ for group in SINO_WATCH_QUERY_GROUPS:
         for query in group['queries']
     ]
 SINO_WATCH_TOTAL_TASKS = sum(len(urls) for urls in SINO_WATCH_DISCOVERY_SOURCES.values())
+# The five local-language query groups returned HTTP 200 with almost no items
+# from 2026-10-25 to 10-31 (an index-coverage gap, not request failures), while
+# the local source heads below already scan the same media daily. They now run
+# once a week; the catalog above stays complete.
+SINO_WATCH_LOCAL_QUERY_WEEKDAY = 0  # Monday
+SINO_WATCH_LOCAL_QUERY_SOURCE_NAMES = {group['source'] for group in SINO_WATCH_LOCAL_QUERY_GROUPS}
+
+def sino_watch_scheduled_discovery_sources(run_date=None):
+    run_date = run_date or TODAY
+    if run_date.weekday() == SINO_WATCH_LOCAL_QUERY_WEEKDAY:
+        return dict(SINO_WATCH_DISCOVERY_SOURCES)
+    return {
+        source: urls
+        for source, urls in SINO_WATCH_DISCOVERY_SOURCES.items()
+        if source not in SINO_WATCH_LOCAL_QUERY_SOURCE_NAMES
+    }
 
 SINO_WATCH_LOCAL_FEEDS = {
     'Sino Watch Local: Kazakhstan (kk)｜Azattyq': 'https://www.azattyq.org/api/',
     'Sino Watch Local: Uzbekistan (uz)｜Gazeta.uz': 'https://gazeta.uz/uz/rss/',
     'Sino Watch Local: Uzbekistan (uz)｜UzA': 'https://uza.uz/oz/rss',
-    'Sino Watch Local: Uzbekistan (uz)｜Kun.uz': 'https://kun.uz/rss',
+    'Sino Watch Local: Uzbekistan (uz)｜Kun.uz': 'https://kun.uz/news/rss?lang=uz',
     'Sino Watch Local: Kyrgyzstan (ky/ru)｜Kabar': 'https://kabar.kg/rss.xml',
     'Sino Watch Local: Kyrgyzstan (ky/ru)｜Kloop': 'https://kloop.kg/feed/',
     'Sino Watch Local: Kyrgyzstan (ky)｜Azattyk': 'https://www.azattyk.org/api/',
@@ -2805,6 +2884,39 @@ def annotate_sino_watch_local_item(item):
     })
     return item
 
+def compile_publisher_term_matcher(terms):
+    """Match publisher names with the same boundary rule as count_terms.
+
+    Plain ASCII names such as 'rand' or 'the diplomat' must match whole words, so
+    'Brand Icon Image' or 'The Diplomatic Insight' no longer pass as trusted.
+    Domain-like or non-ASCII terms such as 'kun.uz' or 'rfe/rl' stay substrings.
+    """
+    word_terms = set()
+    substring_terms = set()
+    for term in terms:
+        term = str(term or '').strip().lower()
+        if not term:
+            continue
+        if re.fullmatch(r'[a-z0-9][a-z0-9 -]*', term):
+            word_terms.add(term)
+        else:
+            substring_terms.add(term)
+    word_pattern = None
+    if word_terms:
+        alternatives = '|'.join(re.escape(term) for term in sorted(word_terms, key=len, reverse=True))
+        word_pattern = re.compile(r'(?<![a-z0-9])(?:' + alternatives + r')(?![a-z0-9])')
+    substring_terms = sorted(substring_terms)
+
+    def matches(text):
+        surface = clean_text(text).lower()
+        if not surface:
+            return False
+        if word_pattern is not None and word_pattern.search(surface):
+            return True
+        return any(term in surface for term in substring_terms)
+
+    return matches
+
 DEEP_DISCOVERY_TRUSTED_PUBLISHERS = [
     'ifri', 'csis', 'center for strategic and international studies',
     'world economic forum', 'eurasia review', 'the diplomat',
@@ -2859,8 +2971,11 @@ DEEP_DISCOVERY_TRUSTED_PUBLISHERS = [
     'manohar parrikar institute', 'idsa.in', 'gateway house',
     'anadolu agency', 'tehran times', 'islamic republic news agency',
     'dawn', 'tolonews', 'trend news agency',
+    # Domain-style publisher labels that whole-word matching would otherwise miss.
+    'frontiersin.org', 'carnegieendowment.org', 'oxussociety.org', 'ponarseurasia.org',
 ]
 DEEP_DISCOVERY_TRUSTED_LOWER = [term.lower() for term in DEEP_DISCOVERY_TRUSTED_PUBLISHERS]
+DEEP_DISCOVERY_TRUSTED_MATCHER = compile_publisher_term_matcher(DEEP_DISCOVERY_TRUSTED_LOWER)
 
 NEIGHBOR_INSTITUTION_PUBLISHER_GROUPS = {
     '俄罗斯': [
@@ -2969,6 +3084,7 @@ SINO_WATCH_TRUSTED_PUBLISHER_TERMS = set(DEEP_DISCOVERY_TRUSTED_LOWER) | {
     'open society', 'rsis', 'saia', 'south asian institute of international affairs',
 }
 SINO_WATCH_TRUSTED_PUBLISHER_LOWER = [term.lower() for term in SINO_WATCH_TRUSTED_PUBLISHER_TERMS]
+SINO_WATCH_TRUSTED_MATCHER = compile_publisher_term_matcher(SINO_WATCH_TRUSTED_PUBLISHER_LOWER)
 
 ACADEMIC_SOURCE_NAMES = {'Academic: Crossref', 'Academic: OpenAlex'}
 
@@ -3204,6 +3320,7 @@ ACADEMIC_FETCH_DIAG = {
     'no_authors': 0,
     'title_short': 0,
     'excluded_title': 0,
+    'book_review': 0,
     'abstract_short': 0,
     'no_ca_anchor': 0,
     'no_date': 0,
@@ -3255,14 +3372,38 @@ ACADEMIC_API_NEXT_ALLOWED = {
 ACADEMIC_API_CACHE = {}
 ACADEMIC_API_429_STREAK = {'crossref': 0, 'openalex': 0}
 ACADEMIC_API_BLOCKED_UNTIL = {'crossref': 0.0, 'openalex': 0.0}
+# An inactive or rejected key falls back to keyless requests for this run.
+ACADEMIC_API_KEY_REJECTED = {'openalex': False}
+
+
+def openalex_key_active():
+    return bool(RUNTIME.openalex_api_key) and not ACADEMIC_API_KEY_REJECTED.get('openalex')
+
+
+def academic_api_auth_headers(provider):
+    if provider == 'openalex' and openalex_key_active():
+        return {'Authorization': 'Bearer ' + RUNTIME.openalex_api_key}
+    return {}
+
+
+def academic_api_request_interval(response, provider):
+    if provider != 'crossref':
+        return 0.20 if openalex_key_active() else 0.75
+    interval = 0.40 if RUNTIME.crossref_mailto else 1.05
+    try:
+        limit = float(response.headers.get('x-rate-limit-limit', ''))
+        window = re.fullmatch(r'(\d+(?:\.\d+)?)s', response.headers.get('x-rate-limit-interval', '').strip())
+        if limit > 0 and window:
+            interval = max(interval, float(window.group(1)) / limit + 0.05)
+    except (TypeError, ValueError):
+        pass
+    return interval
 
 
 def academic_api_url(base_url, params, provider):
-    """Attach provider identity/auth parameters without leaking them into source config."""
+    """Use Crossref mailto; the OpenAlex key travels in a header, never a URL."""
     query = dict(params)
     provider = provider.lower()
-    if provider == 'openalex' and RUNTIME.openalex_api_key:
-        query['api_key'] = RUNTIME.openalex_api_key
     if provider == 'crossref' and RUNTIME.crossref_mailto:
         query['mailto'] = RUNTIME.crossref_mailto
     return base_url + '?' + urllib.parse.urlencode(query)
@@ -3274,6 +3415,7 @@ DISCOVERY_ONLY_SOURCES = {
     'Chatham House Russia and Eurasia', 'Chatham House Search Central Asia',
     'Chatham House Russia-Eurasia Publications',
     'Clingendael Search Central Asia', 'IWPR Investigations Central Asia',
+    'IWPR Central Asia',
     'The Third Pole Central Asia', 'The Third Pole',
     # Candidate archive/search pages with repeated 403/404 responses. Keep
     # the institutions discoverable through targeted queries and publication
@@ -3309,11 +3451,18 @@ def request_academic_api(url, provider, timeout=30):
             if wait_for > 0:
                 time.sleep(wait_for)
             try:
-                response = request_url(url, timeout=timeout, retries=0)
+                auth_headers = academic_api_auth_headers(provider)
+                if auth_headers:
+                    response = request_url(url, timeout=timeout, retries=0, extra_headers=auth_headers)
+                    if response.status_code in {401, 403}:
+                        ACADEMIC_API_KEY_REJECTED[provider] = True
+                        response = request_url(url, timeout=timeout, retries=0)
+                else:
+                    response = request_url(url, timeout=timeout, retries=0)
                 last_response = response
                 if response.status_code != 429:
                     response.raise_for_status()
-                    interval = 0.25 if provider == 'crossref' else (0.20 if RUNTIME.openalex_api_key else 0.75)
+                    interval = academic_api_request_interval(response, provider)
                     ACADEMIC_API_NEXT_ALLOWED[provider] = time.monotonic() + interval
                     ACADEMIC_API_429_STREAK[provider] = 0
                     ACADEMIC_API_CACHE[url] = response
@@ -3322,16 +3471,15 @@ def request_academic_api(url, provider, timeout=30):
                     return response
                 saw_429 = True
                 note_academic_diag('api_429_retry')
-                retry_after = response.headers.get('Retry-After', '')
-                try:
-                    delay = max(1.0, min(8.0, float(retry_after)))
-                except (TypeError, ValueError):
+                delay = retry_after_seconds(response.headers.get('Retry-After', ''))
+                if delay is None:
                     delay = 1.5 * (attempt + 1)
+                deadline = time.monotonic() + delay
+                ACADEMIC_API_NEXT_ALLOWED[provider] = deadline
                 ACADEMIC_API_429_STREAK[provider] = ACADEMIC_API_429_STREAK.get(provider, 0) + 1
-                if ACADEMIC_API_429_STREAK[provider] >= 2:
-                    ACADEMIC_API_BLOCKED_UNTIL[provider] = time.monotonic() + 60.0
+                if delay > MAX_INLINE_RETRY_WAIT or ACADEMIC_API_429_STREAK[provider] >= 2:
+                    ACADEMIC_API_BLOCKED_UNTIL[provider] = max(deadline, time.monotonic() + 60.0)
                     break
-                ACADEMIC_API_NEXT_ALLOWED[provider] = time.monotonic() + delay
             except Exception:
                 if attempt >= 1:
                     raise
@@ -3461,10 +3609,16 @@ KNOWN_DEAD_FEED_SOURCES = {
 
 RESTORED_WEB_SOURCES = set(S_TIER_DAILY_WEB_SOURCES)
 
+# Explicit maintenance holds take precedence over old S-tier/restored flags.
+# TLS failures are retried weekly; they are not classified as dead URLs.
+STABLE_MAINTENANCE_FEEDS = {'CABAR.asia', 'Tajik CSR Analytical Articles'}
+STABLE_MAINTENANCE_WEB = {'CABAR.asia'}
+
 def skipped_feed_sources():
     force = (set(S_TIER_DAILY_FEED_SOURCES) | set(RESTORED_FEED_SOURCES)) - KNOWN_DEAD_FEED_SOURCES
     if STABLE_MODE:
         skipped = (DISABLED_FEED_SOURCES | STABLE_SKIP_FEED_SOURCES) - force
+        skipped |= STABLE_MAINTENANCE_FEEDS
     else:
         skipped = DISABLED_FEED_SOURCES - force
     skipped |= KNOWN_DEAD_FEED_SOURCES
@@ -3477,10 +3631,28 @@ def get_active_web_sources():
     if STABLE_MODE:
         return {
             source: url for source, url in WEB_SOURCES.items()
-            if source not in STABLE_SKIP_WEB_SOURCES and source not in DISCOVERY_ONLY_SOURCES
-            or source in force_web and source not in DISCOVERY_ONLY_SOURCES
+            if source not in DISCOVERY_ONLY_SOURCES
+            and source not in STABLE_MAINTENANCE_WEB
+            and (source not in STABLE_SKIP_WEB_SOURCES or source in force_web)
         }
     return {source: url for source, url in WEB_SOURCES.items() if source not in DISCOVERY_ONLY_SOURCES}
+
+
+def get_active_report_sources():
+    return {source: url for source, url in PDF_REPORT_SOURCES.items()
+            if REPORT_SOURCE_ACCESS_MODE.get(source) != 'discovery-only'}
+
+
+def report_source_job_group(jobs):
+    configured = len(PDF_REPORT_SOURCES) + len(REPORT_API_SOURCE_NAMES)
+    direct = len(get_active_report_sources()) + len(REPORT_API_SOURCE_NAMES)
+    return {
+        'label': 'PDF/报告源', 'kind': 'PDF_REPORT', 'jobs': jobs,
+        'total': direct, 'configured': configured,
+        'skipped_direct': configured - direct,
+        'note': '配置 ' + str(configured) + '；跳过直采 ' + str(configured - direct)
+                + '；直采通道 ' + str(direct) + '；未返回条目不等于访问失败，失败见独立记录',
+    }
 
 
 # Source maintenance is deliberately conservative.  A confirmed-dead or
@@ -3490,8 +3662,11 @@ def get_active_web_sources():
 # stable-skip entry is different: it may receive a bounded, low-frequency
 # check against its existing public endpoint.
 SOURCE_MAINTENANCE_REPAIR_CANDIDATES = {
-    # Keep this registry empty until an official replacement URL has been
-    # checked.  The 2026-10-07 repairs are already part of FEEDS/WEB_SOURCES.
+    'RSS|Kun.uz': [{
+        'kind': 'RSS', 'url': 'https://kun.uz/news/rss?lang=uz',
+        'verified_on': '2026-12-03', 'status': 200,
+        'evidence': 'Official homepage RSS link; 15 parsed entries; former /rss returned 404.',
+    }],
 }
 
 SOURCE_MAINTENANCE_COVERAGE_ALIASES = {
@@ -3532,7 +3707,7 @@ def _maintenance_status(kind, source):
             return 'active'
         if source in KNOWN_DEAD_FEED_SOURCES:
             return 'known-dead'
-        if source in STABLE_SKIP_FEED_SOURCES:
+        if source in STABLE_SKIP_FEED_SOURCES | STABLE_MAINTENANCE_FEEDS:
             return 'stable-skip'
         return 'paused'
     if kind == 'WEB':
@@ -3587,6 +3762,12 @@ def source_maintenance_inventory():
                 'source': source,
                 'urls': [url],
                 'status': _maintenance_status('CANDIDATE_WEB', source),
+            })
+    for source, url in PDF_REPORT_SOURCES.items():
+        if REPORT_SOURCE_ACCESS_MODE.get(source) == 'discovery-only':
+            inventory.append({
+                'key': _maintenance_key('PDF_REPORT', source), 'kind': 'PDF_REPORT',
+                'source': source, 'urls': [url], 'status': 'discovery-only',
             })
     return inventory
 
@@ -4292,6 +4473,12 @@ EVENT_SIGNAL_LOWER = [term.lower() for term in EVENT_SIGNAL_TERMS]
 
 def short_error(exc):
     text = str(exc)
+    text = re.sub(r"""(?i)\b(api_key|mailto)=[^&\s#'"<>]+""", r'\1=<redacted>', text)
+    text = re.sub(r"""(?i)\bBearer\s+[^\s'"<>]+""", 'Bearer <redacted>', text)
+    for value in (RUNTIME.openalex_api_key, RUNTIME.crossref_mailto):
+        if value and len(value) >= 6:
+            for form in (urllib.parse.quote(value, safe=''), value):
+                text = text.replace(form, '<redacted>')
     text = re.sub(r'\s+', ' ', text).strip()
     return text[:300]
 
@@ -4300,12 +4487,14 @@ FETCH_DIAG = {
     'status_429': 0, 'status_5xx': 0, 'timeouts': 0, 'other_errors': 0,
 }
 
-def request_url(url, timeout=12, retries=1):
+def request_url(url, timeout=12, retries=1, extra_headers=None):
     try:
         FETCH_DIAG['requests'] += 1
         headers = dict(HEADERS)
         headers.setdefault('Accept', 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8')
         headers.setdefault('Accept-Language', 'en-US,en;q=0.8,zh-CN;q=0.5')
+        if extra_headers:
+            headers.update(extra_headers)
         response = HTTP_CLIENT.get(url, headers=headers, timeout=timeout, retries=retries)
         # Several institution sites omit or misstate UTF-8 in Content-Type.
         # Correct only the requests default/unknown case; explicit valid
@@ -4562,6 +4751,17 @@ def normalize_summary_display_text(summary, item=None):
     text = clean_rss_summary_html(summary)
     if not text:
         return ''
+    # Bounded caption signatures seen in publisher cards, not ordinary prose
+    # about images. DOM captions are also removed during page extraction.
+    text = re.sub(
+        r'^.{0,300}?\bPhoto Credit:\s*[A-Z][A-Z0-9 &.-]{1,60}?(?=\s+[A-Z][a-z]+\s+(?:is|has|are|will|faces)\b)',
+        '', text,
+    ).strip()
+    text = re.sub(r'^.{0,300}?\bImage:\s*(?:U\.S\.\s*)?[^.]{2,80}\.\s+', '', text)
+    text = re.sub(r'^The Astana Times provides news and information from Kazakhstan and around the world\.\s*', '', text)
+    title = clean_title((item or {}).get('title', ''))
+    if len(title) >= 25:
+        text = re.sub(r'\s+The post\s+' + re.escape(title[:25]) + r'.*$', '', text)
 
     # Academic feeds often prepend venue/author fields with pipe separators;
     # those fields are already rendered in dedicated bibliographic lines.
@@ -4633,9 +4833,9 @@ def summary_context_mismatch(title, summary):
     summary_text = clean_text(summary or '')
     if not title_text or not summary_text:
         return False
-    if not any(term in title_text.lower() for term in STRONG_CA_ANCHOR_LOWER):
+    if not text_has_strong_ca_anchor(title_text.lower()):
         return False
-    if any(term in summary_text.lower() for term in STRONG_CA_ANCHOR_LOWER):
+    if text_has_strong_ca_anchor(summary_text.lower()):
         return False
     title_tokens = set(title_signature_tokens(title_text))
     summary_tokens = set(title_signature_tokens(summary_text))
@@ -4679,14 +4879,18 @@ def enrich_item_from_article(item):
         metadata = fetch_article_metadata(link)
         # Publishers such as Frontiers expose a PDF URL in feeds while the
         # article landing page carries the usable title, abstract and date.
-        if not metadata.get('summary') and (
+        # Journal PDFs that open with an editorial masthead also go there.
+        pdf_front_matter = bool(metadata.get('pdf_front_matter'))
+        if (not metadata.get('summary') or pdf_front_matter) and (
             link.lower().endswith('/pdf') or link.lower().endswith('.pdf')
         ):
             landing_link = re.sub(r'/pdf/?$', '', link, flags=re.I)
             landing_link = re.sub(r'\.pdf(?:\?.*)?$', '', landing_link, flags=re.I)
             if landing_link and landing_link != link:
                 landing_metadata = fetch_article_metadata(landing_link)
-                if landing_metadata.get('summary') or landing_metadata.get('published'):
+                if landing_metadata.get('summary') or (
+                    landing_metadata.get('published') and not metadata.get('summary')
+                ):
                     item['link'] = landing_link
                     link = landing_link
                     metadata = landing_metadata
@@ -4697,6 +4901,12 @@ def enrich_item_from_article(item):
             item['summary'] = ''
             item['summary_mismatch'] = True
             item['summary_enriched'] = False
+        if looks_like_journal_front_matter(old_summary):
+            # A stored masthead excerpt is not a summary and must not block a
+            # real abstract through the length comparison below.
+            old_summary = ''
+            item['summary'] = ''
+            item['summary_enriched'] = False
         prefer_body = (
             item.get('source_type') == 'institution_publication'
             or item.get('source') in (set(PDF_REPORT_SOURCES) | REPORT_API_SOURCE_NAMES)
@@ -4704,7 +4914,12 @@ def enrich_item_from_article(item):
         new_summary = best_metadata_summary(metadata, prefer_body=prefer_body)
         if metadata.get('summary_mismatch'):
             item['summary_mismatch'] = True
-        if new_summary and '%pdf-' not in new_summary.lower() and len(new_summary) >= max(80, len(old_summary) + 20):
+        if (
+            new_summary
+            and '%pdf-' not in new_summary.lower()
+            and not looks_like_journal_front_matter(new_summary)
+            and len(new_summary) >= max(80, len(old_summary) + 20)
+        ):
             item['summary'] = new_summary[:500]
             item['summary_enriched'] = True
         elif old_summary:
@@ -4964,7 +5179,7 @@ def format_auxiliary_statistics_lines(internal_review_count, sino_watch_stats=No
     lines.append(
         '- 涉华负面舆情旁路：抓取 ' + str(stats.get('fetched', 0))
         + ' 条；信号通过 ' + str(stats.get('signal_pass', 0))
-        + ' 条；原文富集候选 ' + str(stats.get('prefiltered', 0))
+        + ' 条；基础预筛通过 ' + str(stats.get('prefiltered', 0))
         + ' 条；质量门槛通过 ' + str(stats.get('quality_pass', 0))
         + ' 条；跨日重复排除 ' + str(stats.get('history_skipped', 0))
         + ' 条；本轮重复排除 ' + str(stats.get('same_run_skipped', 0))
@@ -4977,7 +5192,7 @@ def format_auxiliary_statistics_lines(internal_review_count, sino_watch_stats=No
         lines.append(
             '- 宽口径待核验线索：核心信号通过 ' + str(lead_stats.get('signal_pass', 0))
             + ' 条；进入候选 ' + str(lead_stats.get('prefiltered', 0))
-            + ' 条；严格门槛未通过 ' + str(lead_rejected)
+            + ' 条；留池条目中严格门槛未通过 ' + str(lead_rejected)
             + ' 条；今日新增 ' + str(lead_stats.get('selected', 0))
             + ' 条；详情见 ' + SINO_WATCH_LEAD_POOL_FILE.name + '。'
         )
@@ -5042,13 +5257,18 @@ def write_source_health_log(feed_jobs, web_jobs, active_feed_count, active_web_c
     for group in extra_source_jobs:
         unit = '查询任务' if group.get('kind') in {'DEEP_DISCOVERY', 'ACADEMIC', 'SINO_WATCH'} else '来源'
         suffix = '；任务数不等于出版方数量' if unit == '查询任务' else ''
+        if group.get('note'):
+            suffix += '；' + group['note']
         lines.append(
             group['label'] + ' 返回非空' + unit + '：' + str(jobs_with_items(group['jobs']))
             + ' / ' + str(group['total']) + '；原始条目 ' + str(job_item_total(group['jobs'])) + ' 条' + suffix
         )
     lines.append('主源失败记录数：' + str(warning_count({'RSS', 'WEB'})))
     if ENABLE_ACADEMIC_SOURCES and any(ACADEMIC_FETCH_DIAG.values()):
-        lines.append('学术 API 身份配置：OpenAlex API key=' + ('已配置' if RUNTIME.openalex_api_key else '未配置')
+        openalex_identity = '已配置' if RUNTIME.openalex_api_key else '未配置'
+        if RUNTIME.openalex_api_key and ACADEMIC_API_KEY_REJECTED.get('openalex'):
+            openalex_identity = '已配置但被拒（可能尚未激活或凭据失效），本次已改用无 key 模式'
+        lines.append('学术 API 身份配置：OpenAlex API key=' + openalex_identity
                      + '；Crossref mailto=' + ('已配置' if RUNTIME.crossref_mailto else '未配置') + '。')
         lines.append('学术门禁诊断（OpenAlex/Crossref 抓取阶段）：'
                      + ' api_results=' + str(ACADEMIC_FETCH_DIAG.get('api_results', 0))
@@ -5056,6 +5276,7 @@ def write_source_health_log(feed_jobs, web_jobs, active_feed_count, active_web_c
                      + ' venue_not_whitelist=' + str(ACADEMIC_FETCH_DIAG.get('venue_not_whitelist', 0))
                      + ' abstract_short=' + str(ACADEMIC_FETCH_DIAG.get('abstract_short', 0))
                      + ' no_ca_anchor=' + str(ACADEMIC_FETCH_DIAG.get('no_ca_anchor', 0))
+                     + ' book_review=' + str(ACADEMIC_FETCH_DIAG.get('book_review', 0))
                      + ' no_doi=' + str(ACADEMIC_FETCH_DIAG.get('no_doi', 0))
                      + ' errors=' + str(ACADEMIC_FETCH_DIAG.get('errors', 0))
                      + ' api_429_retry=' + str(ACADEMIC_FETCH_DIAG.get('api_429_retry', 0))
@@ -5342,7 +5563,7 @@ def fetch_feed(url, source_name, warning_kind='RSS'):
                 if warning_kind == 'DEEP_DISCOVERY':
                     if any(term in item_text for term in DEEP_DISCOVERY_EXCLUDED_LOWER):
                         continue
-                    if not any(term in publisher_text for term in DEEP_DISCOVERY_TRUSTED_LOWER):
+                    if not DEEP_DISCOVERY_TRUSTED_MATCHER(publisher_text):
                         continue
                 else:
                     if not publisher or any(term in publisher_text for term in SINO_WATCH_EXCLUDED_PUBLISHER_LOWER):
@@ -5383,7 +5604,7 @@ def fetch_feed(url, source_name, warning_kind='RSS'):
                             and any(name in publisher_text for name in TOP_TIER_MEDIA_PUBLISHERS)
                             else (
                                 2 if warning_kind == 'SINO_WATCH'
-                                and any(term in publisher_text for term in SINO_WATCH_TRUSTED_PUBLISHER_LOWER)
+                                and SINO_WATCH_TRUSTED_MATCHER(publisher_text)
                                 else (2 if warning_kind == 'DEEP_DISCOVERY' else 3)
                             )
                         )
@@ -5417,8 +5638,14 @@ def fetch_article_metadata(link, response_fetcher=None):
         if 'application/pdf' in content_type_header or resp.content[:4] == b'%PDF':
             pdf_text = clean_text(extract_pdf_text(resp.content))
             if pdf_text:
-                metadata['summary'] = excerpt(pdf_text, 500)
-                metadata['body_summary'] = metadata['summary']
+                summary_text = excerpt(pdf_text, 500)
+                if looks_like_journal_front_matter(pdf_text):
+                    # The opening is an editorial masthead; use the abstract
+                    # that follows it, or nothing, and let callers fall back.
+                    summary_text = abstract_after_front_matter(pdf_text, 500)
+                    metadata['pdf_front_matter'] = True
+                metadata['summary'] = summary_text
+                metadata['body_summary'] = summary_text
                 metadata['content_type'] = 'PDF report'
                 metadata['word_count'] = len(re.findall(r'\b[\w-]+\b', pdf_text, re.UNICODE))
                 metadata['access_status'] = 'open'
@@ -5487,6 +5714,8 @@ def fetch_article_metadata(link, response_fetcher=None):
             value = clean_text(value)
             if value and value.lower() not in [part.lower() for part in content_type_parts]:
                 content_type_parts.append(value)
+        for caption in soup.select('figcaption, .wp-caption-text, .photo-caption, .image-caption'):
+            caption.decompose()
         paragraphs = [
             clean_text(p.get_text(' ', strip=True))
             for p in soup.select('article p, main p, .entry-content p, .post-content p, p')[:80]
@@ -5515,12 +5744,12 @@ def fetch_article_metadata(link, response_fetcher=None):
                 if normalize_title_key(paragraph) == meta_key:
                     paragraphs = paragraphs[paragraph_index:]
                     break
-        body_summary = ' '.join(paragraphs[:2])
+        body_summary = normalize_summary_display_text(' '.join(paragraphs[:2]))
         body_text = ' '.join(paragraphs)
-        extracted_text = clean_text(extract_main_text(resp.text, link))
+        extracted_text = clean_text(extract_main_text(str(soup), link))
         if len(extracted_text) >= max(600, len(body_text) + 120):
             body_text = extracted_text
-            extracted_summary = excerpt(extracted_text, 500)
+            extracted_summary = excerpt(normalize_summary_display_text(extracted_text), 500)
             structured_fields = re.findall(r'"[A-Za-z][^"\r\n]{0,40}"\s*:', extracted_summary)
             if len(structured_fields) < 3:
                 body_summary = extracted_summary
@@ -5529,10 +5758,10 @@ def fetch_article_metadata(link, response_fetcher=None):
             body_summary = ''
             metadata['body_summary_mismatch'] = True
         metadata['body_summary'] = body_summary[:500]
-        summary = meta_summary
+        summary = normalize_summary_display_text(meta_summary)
         # Prefer body excerpt when meta description is missing, too short, or off-topic site boilerplate.
         if body_summary:
-            meta_has_ca_anchor = any(term in summary.lower() for term in STRONG_CA_ANCHOR_LOWER)
+            meta_has_ca_anchor = text_has_strong_ca_anchor(summary.lower())
             caption_like_summary = (
                 len(summary) < 220
                 and any(term in summary.lower() for term in [
@@ -5961,6 +6190,49 @@ def discover_sitemap_research_urls(sitemap_urls, allowed_paths=None, max_documen
     return ranked[:max_candidates]
 
 
+def fetch_osce_policy_briefs(source_name, url, history_keys=None):
+    """Adapt paragraph cards; normal enrichment and public gates still apply."""
+    response = request_url(url, timeout=18, retries=1)
+    response.raise_for_status()
+    registry = institution_source_metadata(source_name)
+    results = []
+    seen = set(history_keys or [])
+    for card in policy_brief_cards(response.content, url):
+        abstract = clean_text(card['abstract'])
+        month = card.get('publication_month')
+        item = {
+            'source': source_name,
+            'title': card['title'],
+            'link': card['link'],
+            'summary': abstract[:500],
+            'research_abstract': abstract[:12000],
+            'published': f"{card['publication_year']}-{month:02d}" if month else '',
+            'publication_year': card['publication_year'],
+            'date_precision': 'month' if month else 'year',
+            'publication_authors': card['publication_authors'],
+            'content_type': 'policy brief',
+            'source_type': 'institution_publication',
+            'institution': registry['institution'],
+            'institution_publication_kind': registry['kind'],
+            'source_tier': registry['tier'],
+            'access_status': 'unknown',
+            'id': source_name + ':' + card['link'],
+        }
+        if len(abstract) < 120 or not has_strong_central_asia_anchor(item):
+            continue
+        keys = item_history_keys(item)
+        if keys & seen:
+            continue
+        refresh_item_evidence(item)
+        if not is_recent_item(item):
+            continue
+        seen.update(keys)
+        results.append(item)
+        if len(results) >= 10:
+            break
+    return results
+
+
 def fetch_pdf_reports(source_name, url, warning_kind='PDF_REPORT', history_keys=None):
     # Known bot-challenged archives are covered by targeted discovery queries.
     # Do not hit them again from the report worker: repeated 403/404 noise hides
@@ -5972,6 +6244,8 @@ def fetch_pdf_reports(source_name, url, warning_kind='PDF_REPORT', history_keys=
     try:
         seen_links = set()
         adapter = INSTITUTION_ADAPTER_CONFIG.get(source_name, {})
+        if adapter.get('card_parser') == 'osce_policy_briefs':
+            return fetch_osce_policy_briefs(source_name, url, history_keys=history_keys)
         adapter_selectors = adapter.get('selectors') or ['a[href]']
         adapter_paths = adapter.get('allowed_paths') or []
         adapter_excludes = [term.lower() for term in adapter.get('exclude_terms', [])]
@@ -5999,10 +6273,10 @@ def fetch_pdf_reports(source_name, url, warning_kind='PDF_REPORT', history_keys=
             surface = (title + ' ' + summary + ' ' + body_summary + ' ' + candidate_url).lower()
             if adapter_excludes and any(term in surface for term in adapter_excludes):
                 continue
-            if not any(term in surface for term in STRONG_CA_ANCHOR_LOWER):
+            if not text_has_strong_ca_anchor(surface):
                 continue
             title_link_surface = (title + ' ' + candidate_url).lower()
-            title_link_anchor = any(term in title_link_surface for term in STRONG_CA_ANCHOR_LOWER)
+            title_link_anchor = text_has_strong_ca_anchor(title_link_surface)
             fulltext_mentions = int(metadata.get('central_asia_fulltext_mentions', 0) or 0)
             if not title_link_anchor and fulltext_mentions < 2:
                 continue
@@ -6012,7 +6286,7 @@ def fetch_pdf_reports(source_name, url, warning_kind='PDF_REPORT', history_keys=
                 candidate_summary = body_summary
             elif (
                 body_summary
-                and not any(term in summary_anchor_surface for term in STRONG_CA_ANCHOR_LOWER)
+                and not text_has_strong_ca_anchor(summary_anchor_surface)
             ):
                 # Put the body excerpt first so the Central Asia evidence is not
                 # truncated behind a generic meta description.
@@ -6150,7 +6424,7 @@ def fetch_pdf_reports(source_name, url, warning_kind='PDF_REPORT', history_keys=
                 relevance = (title + ' ' + link + ' ' + context_text).lower()
                 if source_name == 'Davis Center Central Asia Publications':
                     davis_title_surface = (title + ' ' + link).lower()
-                    if not any(term in davis_title_surface for term in STRONG_CA_ANCHOR_LOWER):
+                    if not text_has_strong_ca_anchor(davis_title_surface):
                         continue
                     if any(term in davis_title_surface for term in [
                         'book review', 'book-review', 'review of', 'journal issue',
@@ -6159,7 +6433,7 @@ def fetch_pdf_reports(source_name, url, warning_kind='PDF_REPORT', history_keys=
                         'memoir', 'obituary',
                     ]):
                         continue
-                if not any(term in relevance for term in STRONG_CA_ANCHOR_LOWER):
+                if not text_has_strong_ca_anchor(relevance):
                     continue
                 item_date = infer_date_from_context(title, link, context_text)
                 metadata = {'title': '', 'summary': '', 'published': None, 'content_type': '', 'word_count': 0, 'access_status': 'unknown'}
@@ -6356,7 +6630,7 @@ def fetch_world_bank_reports(warning_kind='PDF_REPORT'):
                 if len(abstract) < 200:
                     continue
                 relevance_text = (title + ' ' + abstract).lower()
-                if not any(term in relevance_text for term in STRONG_CA_ANCHOR_LOWER):
+                if not text_has_strong_ca_anchor(relevance_text):
                     continue
                 guid = clean_text(document.get('guid', ''))
                 link = clean_text(document.get('url', ''))
@@ -6491,11 +6765,96 @@ def openalex_abstract(inverted_index):
     positioned_words.sort(key=lambda pair: pair[0])
     return clean_text(' '.join(word for _, word in positioned_words))
 
-def academic_quality_gate(title, abstract, venue, doi, authors, diagnose=False):
+# Book reviews in T&F, Brill and CUP journals often reuse the reviewed book's
+# title and are typed as ordinary articles. Signals below were calibrated on
+# 2026-10-31 against whitelist-journal OpenAlex/Crossref records (344 book
+# reviews, 803 articles): each one had zero false positives on gate-passing
+# articles. Broader rules (": a review of", prices in abstracts, early title
+# repeats) misfired on real research and are deliberately not used.
+ACADEMIC_NON_RESEARCH_WORK_TYPES = {
+    'book-review', 'editorial', 'erratum', 'letter', 'paratext', 'retraction',
+}
+BOOK_REVIEW_ISBN_RE = re.compile(r'\bISBN(?:-1[03])?\b', re.I)
+BOOK_REVIEW_PAGES_RE = re.compile(r'\b\d{2,4}\s*pp\b\.?|\bpp\.\s*[ivxlc\d]', re.I)
+BOOK_REVIEW_BINDING_RE = re.compile(
+    r'\((?:hbk|pbk|hb|pb|hardback|paperback|hardcover|e-?book)\)'
+    r'|\b(?:hardback|paperback|hardcover|open access e-?book)\b',
+    re.I,
+)
+BOOK_REVIEW_PRICE_RE = re.compile(r'[£€]\s?\d+(?:[.,]\d{2})?|\bUS\$\s?\d+\.\d{2}\b|\$\d+\.\d{2}\b')
+# Case-sensitive on purpose: "press, 2024" inside research prose is not an imprint.
+# A year range ("Press, 1991-2020") is a period label, not a citation line.
+BOOK_REVIEW_IMPRINT_RE = re.compile(
+    r'\b(?:Press|Publishing|Publishers|Verlag|Routledge|Palgrave(?: Macmillan)?|Edward Elgar|Brill'
+    r'|Springer(?: Nature)?(?: Switzerland)?|Bloomsbury(?: Academic)?|I\.\s?B\.\s?Tauris'
+    r'|Lexington Books|Rowman (?:&|and) Littlefield|Zed Books|Hurst)\b[,.]?\s*(?:19|20)\d{2}\b'
+    r'(?!\s*[-\u2013\u2014]\s*\d)'
+)
+BOOK_REVIEW_BYLINE_RE = re.compile(r',\s*(?:written|edited|translated|compiled)\s+by\s+\S', re.I)
+_BOOK_REVIEW_ADJECTIVES = (
+    r'(?:(?:new|edited|timely|important|excellent|welcome|rich|ambitious|essential|valuable'
+    r'|insightful|comprehensive)[ ,]+){0,3}'
+)
+BOOK_REVIEW_OPENING_RE = re.compile(
+    r'(?:^|[.!?]\s+)(?:this|the|the present)\s+' + _BOOK_REVIEW_ADJECTIVES
+    + r'(?:book|volume|monograph|edited collection|collection of essays)\b(?![\s-]+of\b)(?!-)'
+    + r'|\bis an?\s+' + _BOOK_REVIEW_ADJECTIVES
+    + r'(?:book|volume|monograph|guidebook|edited collection)\b(?![\s-]+of\b)',
+    re.I,
+)
+
+def _book_review_norm(text):
+    return re.sub(r'[^a-z0-9]+', ' ', (text or '').lower()).strip()
+
+def _book_review_citation_marks(text):
+    patterns = (
+        ('isbn', BOOK_REVIEW_ISBN_RE),
+        ('pages', BOOK_REVIEW_PAGES_RE),
+        ('binding', BOOK_REVIEW_BINDING_RE),
+        ('price', BOOK_REVIEW_PRICE_RE),
+        ('imprint', BOOK_REVIEW_IMPRINT_RE),
+    )
+    return {name for name, pattern in patterns if pattern.search(text or '')}
+
+def academic_book_review_reason(title, abstract, subtitle='', work_type=''):
+    """Return why metadata looks like a book review, or '' for research articles."""
+    if (work_type or '').strip().lower() in ACADEMIC_NON_RESEARCH_WORK_TYPES:
+        return 'work_type'
+    title = clean_text(title)
+    abstract = clean_text(abstract)
+    subtitle = clean_text(subtitle)
+    subtitle_marks = _book_review_citation_marks(subtitle)
+    if 'isbn' in subtitle_marks or 'imprint' in subtitle_marks or len(subtitle_marks) >= 2:
+        return 'subtitle_citation'
+    title_marks = _book_review_citation_marks(title)
+    if 'isbn' in title_marks or len(title_marks) >= 2:
+        return 'title_citation'
+    if BOOK_REVIEW_BYLINE_RE.search(title):
+        return 'title_byline'
+    norm_title = _book_review_norm(title)
+    norm_abstract = _book_review_norm(abstract)
+    if not norm_abstract:
+        return ''
+    if len(norm_title) >= 30 and (
+        norm_abstract.startswith(norm_title) or norm_abstract.startswith('in ' + norm_title)
+    ):
+        return 'abstract_repeats_title'
+    main_title = _book_review_norm(re.split(r'[:?;.]', title)[0])
+    if len(main_title) >= 25 and len(main_title.split()) >= 4:
+        if norm_abstract.startswith('in ' + main_title + ' '):
+            return 'abstract_repeats_title'
+        if re.match(r'^(?:[a-z]+ ){1,4}s ' + re.escape(main_title) + r'\b', norm_abstract):
+            return 'abstract_names_author_title'
+    if BOOK_REVIEW_OPENING_RE.search(abstract[:300]):
+        return 'abstract_describes_book'
+    return ''
+
+def academic_quality_gate(title, abstract, venue, doi, authors, diagnose=False, subtitle='', work_type=''):
     """Whitelist journal + DOI/authors + abstract length + strong CA anchor.
 
     Topical journals: title OR abstract may carry the CA anchor (not title-only).
     Regional journals: title+abstract together must show CA relevance.
+    Book reviews are rejected by metadata signals, not by title words alone.
     """
     title = clean_text(title)
     abstract = clean_text(abstract)
@@ -6521,6 +6880,10 @@ def academic_quality_gate(title, abstract, venue, doi, authors, diagnose=False):
         if diagnose:
             note_academic_diag('excluded_title')
         return False
+    if academic_book_review_reason(title, abstract, subtitle=subtitle, work_type=work_type):
+        if diagnose:
+            note_academic_diag('book_review')
+        return False
     minimum_abstract = (
         ACADEMIC_TOPICAL_MIN_ABSTRACT_CHARS
         if venue_key in ACADEMIC_TOPICAL_JOURNAL_KEYS
@@ -6531,7 +6894,7 @@ def academic_quality_gate(title, abstract, venue, doi, authors, diagnose=False):
             note_academic_diag('abstract_short')
         return False
     full_text = (title + ' ' + abstract).lower()
-    full_text_has_anchor = any(term in full_text for term in STRONG_CA_ANCHOR_LOWER)
+    full_text_has_anchor = text_has_strong_ca_anchor(full_text)
     # Topical and regional both accept title-or-abstract anchors; topical still needs
     # longer abstracts (above) so generic World Development papers do not flood in.
     if not full_text_has_anchor:
@@ -6571,13 +6934,18 @@ def _academic_item_from_crossref(work, source_name='Academic: Crossref'):
         note_academic_diag('no_date')
         return None
     note_academic_diag('api_results')
-    if not academic_quality_gate(title, abstract, venue, doi, authors, diagnose=True):
+    if not academic_quality_gate(
+        title, abstract, venue, doi, authors, diagnose=True,
+        subtitle=work.get('subtitle') or '',
+        work_type=work.get('type') or '',
+    ):
         return None
     return {
         'source': source_name,
         'title': title[:220],
         'link': link,
         'summary': academic_summary(venue, authors, abstract),
+        'academic_abstract': abstract[:12000],
         'published': published_date,
         'academic_quality': True,
         'source_type': 'academic_paper',
@@ -6603,7 +6971,10 @@ def _academic_item_from_openalex(work, source_name='Academic: OpenAlex', durable
         note_academic_diag('no_date')
         return None
     note_academic_diag('api_results')
-    if not academic_quality_gate(title, abstract, venue, doi, authors, diagnose=True):
+    if not academic_quality_gate(
+        title, abstract, venue, doi, authors, diagnose=True,
+        work_type=work.get('type') or '',
+    ):
         return None
     link = doi_url or clean_text(primary_location.get('landing_page_url', ''))
     if not link:
@@ -6613,6 +6984,7 @@ def _academic_item_from_openalex(work, source_name='Academic: OpenAlex', durable
         'title': title[:220],
         'link': link,
         'summary': academic_summary(venue, authors, abstract),
+        'academic_abstract': abstract[:12000],
         'published': published_date,
         'academic_quality': True,
         'source_type': 'academic_paper',
@@ -6624,6 +6996,64 @@ def _academic_item_from_openalex(work, source_name='Academic: OpenAlex', durable
         'durable_backfill': bool(durable_backfill),
         'id': source_name + ':' + (doi or clean_text(work.get('id', ''))),
     }
+
+ACADEMIC_BOOK_REVIEW_CHECK_BATCH = 20
+
+def academic_item_doi(item):
+    for value in (item.get('link', ''), item.get('id', '')):
+        match = re.search(r'\b10\.\d{4,9}/\S+', value or '')
+        if match:
+            return match.group(0).rstrip('.').lower()
+    return ''
+
+def filter_academic_book_reviews(items):
+    """Drop OpenAlex 'article' records whose Crossref metadata is a book review.
+
+    OpenAlex omits the subtitle where T&F prints the reviewed book's citation
+    (publisher, year, pages, ISBN). Crossref keeps it, so OpenAlex items are
+    rechecked in small DOI batches. Fails open: if Crossref is unavailable the
+    items stay and a source warning is recorded.
+    """
+    dois = sorted({
+        doi for doi in (
+            academic_item_doi(item) for item in items
+            if item.get('source') == 'Academic: OpenAlex'
+        )
+        if doi and ',' not in doi
+    })
+    if not dois:
+        return list(items)
+    flagged = set()
+    for start in range(0, len(dois), ACADEMIC_BOOK_REVIEW_CHECK_BATCH):
+        chunk = dois[start:start + ACADEMIC_BOOK_REVIEW_CHECK_BATCH]
+        try:
+            params = {
+                'filter': ','.join('doi:' + doi for doi in chunk),
+                'select': 'DOI,title,subtitle',
+                'rows': len(chunk),
+            }
+            url = academic_api_url('https://api.crossref.org/works', params, 'crossref')
+            response = request_academic_api(url, 'crossref', timeout=20)
+            for work in response.json().get('message', {}).get('items', []):
+                titles = work.get('title') or []
+                if academic_book_review_reason(
+                    titles[0] if titles else '', '',
+                    subtitle=work.get('subtitle') or '',
+                ):
+                    flagged.add(clean_text(work.get('DOI', '')).lower())
+        except Exception as exc:
+            note_academic_diag('errors')
+            record_source_warning('ACADEMIC', 'Academic: Crossref', 'book-review-check', exc)
+    if not flagged:
+        return list(items)
+    kept = []
+    for item in items:
+        if item.get('source') == 'Academic: OpenAlex' and academic_item_doi(item) in flagged:
+            note_academic_diag('book_review')
+            ACADEMIC_FETCH_DIAG['pass'] = max(0, ACADEMIC_FETCH_DIAG.get('pass', 0) - 1)
+            continue
+        kept.append(item)
+    return kept
 
 def fetch_crossref(query, warning_kind='ACADEMIC'):
     source_name = 'Academic: Crossref'
@@ -7428,7 +7858,7 @@ def is_recent_item(item):
 
 def is_new_discovery_item(item):
     """Material newly discovered in the rolling window, not necessarily published today."""
-    if clean_text(item.get('date_precision', '')).lower() == 'year':
+    if clean_text(item.get('date_precision', '')).lower() in {'year', 'month'}:
         return False
     item_date = parse_item_published_date(item)
     if not item_date:
@@ -7458,42 +7888,63 @@ STRONG_CA_ANCHOR_TERMS = [
     'qozogʻiston', "qozog'iston", 'qozogiston', 'oʻzbekiston', "o'zbekiston", 'ozbekiston',
     'qirgʻiziston', "qirg'iziston", 'qirgiziston', 'tojikiston', 'turkmaniston',
     'toshkent', 'bishkek', 'dushanbe', 'ashxobod',
-    'Казакстан', 'Кыргызстан', 'Тажикстан', 'Түркмөнстан', 'Бишкек', 'Ош',
+    'Казакстан', 'Кыргызстан', 'Тажикстан', 'Түркмөнстан', 'Бишкек',
     'Қазоқистон', 'Ӯзбекистон', 'Қирғизистон', 'Тоҷикистон', 'Туркманистон',
+    # Uzbek Cyrillic names (Ў, not the Tajik Ӯ above) and Tajik "Узбекистон".
+    # Before 2026-11-01 "Тошкент" anchored only through the bare "ош" substring.
+    'Тошкент', 'Ўзбекистон', 'Қозоғистон', 'Тожикистон', 'Фарғона', 'Узбекистон',
     'Gazagystan', 'Özbegistan', 'Gyrgyzystan', 'Täjigistan', 'Aşgabat',
 ]
-STRONG_CA_ANCHOR_LOWER = [term.lower() for term in STRONG_CA_ANCHOR_TERMS]
+# Uzbek Latin writes the o'/g' letters with U+02BB, a straight quote, curly
+# quotes or U+02BC depending on the site; Spot and Kun.uz use U+2018.
+UZBEK_APOSTROPHE_CHARS = ('\u02bb', "'", '\u2018', '\u2019', '\u02bc')
+
+def with_apostrophe_variants(terms):
+    """Append every apostrophe spelling of terms that contain one.
+
+    Existing entries, including duplicates, are kept in place because the
+    full-text mention counter sums over this list.
+    """
+    expanded = list(terms)
+    present = set(expanded)
+    for term in terms:
+        marks = [mark for mark in UZBEK_APOSTROPHE_CHARS if mark in term]
+        if not marks:
+            continue
+        for variant_mark in UZBEK_APOSTROPHE_CHARS:
+            variant = term
+            for mark in marks:
+                variant = variant.replace(mark, variant_mark)
+            if variant not in present:
+                expanded.append(variant)
+                present.add(variant)
+    return expanded
+
+STRONG_CA_ANCHOR_LOWER = with_apostrophe_variants([term.lower() for term in STRONG_CA_ANCHOR_TERMS])
+# "Ош" (Osh) is too short for substring matching: "ошибки", "отношения" and
+# "хорошо" contain it. It must stand alone, optionally with a Russian or Kyrgyz
+# case ending or the adjective "ошский". Tajik/Uzbek "ош" (food, pilaf) still
+# matches; that ambiguity is accepted.
+CA_ANCHOR_OSH_RE = re.compile(
+    r'(?<!\w)ош(?:а|у|е|ем|ом|ко|то|ту|тон|тун|тогу|ск\w*)?(?!\w)',
+    re.UNICODE,
+)
+
+def text_has_strong_ca_anchor(text):
+    """Shared Central Asia anchor test for already lowercased text."""
+    text = text or ''
+    return (
+        any(term in text for term in STRONG_CA_ANCHOR_LOWER)
+        or bool(CA_ANCHOR_OSH_RE.search(text))
+    )
 
 def has_strong_central_asia_anchor(item):
-    text = item_content_text(item)
-    ca_substance_terms = [
-        'kazakhstan', 'uzbekistan', 'kyrgyzstan', 'kyrgyz republic', 'tajikistan', 'turkmenistan',
-        'astana', 'almaty', 'tashkent', 'bishkek', 'dushanbe', 'ashgabat',
-        'tokayev', 'mirziyoyev', 'rahmon', 'japarov',
-        'middle corridor', 'trans-caspian', 'transcaspian', 'caspian corridor', 'caspian sea',
-        'titr', 'fergana', 'aral sea', 'amu darya', 'syr darya',
-        '中亚五国', '哈萨克斯坦', '乌兹别克斯坦', '吉尔吉斯斯坦', '塔吉克斯坦', '土库曼斯坦',
-        '中间走廊', '跨里海',
-        'казахстан', 'узбекистан', 'кыргызстан', 'киргизия', 'таджикистан', 'туркменистан',
-        'средний коридор', 'транскаспий',
-        'қазақстан', 'өзбекстан', 'қырғызстан', 'тәжікстан', 'түрікменстан',
-        'астана', 'алматы', 'ташкент', 'бішкек', 'душанбе', 'ашхабад',
-        'qozogʻiston', "qozog'iston", 'qozogiston', 'oʻzbekiston', "o'zbekiston", 'ozbekiston',
-        'qirgʻiziston', "qirg'iziston", 'qirgiziston', 'tojikiston', 'turkmaniston',
-        'toshkent', 'bishkek', 'dushanbe', 'ashxobod',
-        'Казакстан', 'Кыргызстан', 'Тажикстан', 'Түркмөнстан', 'Бишкек', 'Ош',
-        'Қазоқистон', 'Ӯзбекистон', 'Қирғизистон', 'Тоҷикистон', 'Туркманистон',
-        'Gazagystan', 'Özbegistan', 'Gyrgyzystan', 'Täjigistan', 'Aşgabat',
-    ]
-    has_substance = any(term in text for term in ca_substance_terms)
-    has_generic = 'central asia' in text or '中亚' in text
-    # Georgia/Caucasus-only pieces without CA substance are not CA anchors.
-    if re.search(r'\b(georgia|georgian|tbilisi)\b', text) and not (has_substance or has_generic):
-        return False
-    # Broad "Eurasia + Iran/Afghanistan" framing is not enough. This avoids
-    # admitting Caucasus- or Middle East-centered corridor studies merely
-    # because their route could indirectly affect Central Asia.
-    return has_substance or has_generic
+    # Uses the shared lowercased table. The former private copy compared
+    # mixed-case entries ("Бишкек", "Тоҷикистон") with lowercased text, so
+    # they never matched. Broad "Eurasia + Iran/Afghanistan" or Caucasus-only
+    # framing is still not enough: only named Central Asian places, leaders,
+    # corridors or the region itself count.
+    return text_has_strong_ca_anchor(item_content_text(item))
 
 HIGH_VALUE_LOCAL_ECON_TERMS = [
     'critical mineral', 'rare earth', 'tungsten', 'uranium', 'copper', 'lithium',
@@ -7822,6 +8273,16 @@ def is_public_simple_news(item):
 def is_news_aggregation_item(item):
     title = clean_title(item.get('title', '')).lower()
     text = item_content_text(item)
+    if re.search(r'\bazatnews\b|/azatnews-', title + ' ' + item.get('link', ''), re.I):
+        return True
+    # Programme descriptions often concatenate several unrelated headlines.
+    segments = re.split(r'[|｜]', clean_text(item.get('summary', '')))
+    bibliographic_fields = re.search(r'\b(?:authors?|mentors?)\s*[:：]|\babstract\b',
+                                     item.get('summary', ''), re.I)
+    if (not is_academic_item(item) and not bibliographic_fields
+            and int(item.get('word_count', 0) or 0) < 200
+            and sum(len(segment.strip()) >= 15 for segment in segments) >= 3):
+        return True
     return any(term in title or term in text for term in PUBLIC_NEWS_AGGREGATION_LOWER)
 
 def has_public_deep_signal(item):
@@ -7839,6 +8300,12 @@ def has_public_deep_signal(item):
 def is_deep_discovery_source(source):
     return (source or '').startswith('Deep Discovery: Google News')
 
+INSTITUTION_PUBLICATION_HOSTS = {
+    (urllib.parse.urlparse(url).hostname or '').removeprefix('www.')
+    for source, url in PDF_REPORT_SOURCES.items() if source in INSTITUTION_SOURCE_REGISTRY
+}
+
+
 def is_report_grade_item(item):
     source = item.get('source', '')
     if source in COUNTRY_ASSESSMENT_SOURCE_NAMES or is_country_assessment_item(item):
@@ -7848,13 +8315,22 @@ def is_report_grade_item(item):
         title_link = (item_title_text(item) + ' ' + link_relevance_text(item.get('link', ''))).lower()
         if source in REPORT_API_SOURCE_NAMES:
             return True
-        return any(term in title_link for term in STRONG_CA_ANCHOR_LOWER)
+        return text_has_strong_ca_anchor(title_link)
     link_path = urllib.parse.urlparse(item.get('link', '')).path.lower()
     formal_publication_paths = ['/papers/', '/policy-brief', '/working-paper', '/reports/']
     if source in (DEEP_ANALYSIS_SOURCES | CENTRAL_ASIA_SPECIALIST_SOURCES) or is_deep_discovery_source(source):
         text = item_content_text(item)
+        host = (urllib.parse.urlparse(item.get('link', '')).hostname or '').removeprefix('www.')
+        # Institutional RSS may lack source_type metadata. A first-party host
+        # plus a publication-series label preserves those original briefs.
+        primary_series = host in INSTITUTION_PUBLICATION_HOSTS and re.search(
+            r'\b(?:policy brief|working paper|research paper|annual report|country report)\b',
+            item_title_text(item) + ' ' + clean_text(item.get('summary', ''))[:160].lower(),
+        )
         if has_strong_central_asia_anchor(item) and (
-            any(term in text for term in REPORT_CLASSIFICATION_LOWER)
+            (item.get('source_type') == 'institution_publication'
+             and any(term in text for term in REPORT_CLASSIFICATION_LOWER))
+            or primary_series
             or any(path in link_path for path in formal_publication_paths)
         ):
             return True
@@ -7998,6 +8474,32 @@ def research_freshness_bucket(item):
     return 1
 
 
+def mechanism_reading_for_item(item):
+    """Use only the current title-consistent gate summary for ranking hints."""
+    summary = clean_rss_summary_html(item.get('summary', ''))
+    if summary_context_mismatch(item.get('title', ''), summary):
+        return {}
+    return mechanism_reading_evidence(summary)
+
+
+def research_selection_sort_key(item, prestige=0):
+    """A bounded reading preference; anchors, recency and gates are unchanged."""
+    bonus = mechanism_reading_for_item(item).get('ranking_bonus', 0)
+    return (
+        *same_day_anchor_sort_key(item),
+        -research_freshness_bucket(item),
+        -(item.get('priority_score', 0) + bonus),
+        -item.get('depth_score', 0),
+        -prestige,
+        -int(item.get('word_count', 0) or 0),
+        -item.get('kw_score', 0),
+        -published_ordinal(item),
+        clean_text(item.get('source', '')).lower(),
+        clean_text(item.get('title', '')).lower(),
+        normalize_history_link(item.get('link', '')).lower(),
+    )
+
+
 def same_run_variant_score(item):
     """Prefer the richest copy when the same article arrives through several paths."""
     summary_len = len(clean_text(item.get('summary', '')))
@@ -8101,11 +8603,13 @@ def is_trusted_deep_discovery_item(item):
     publisher = deep_discovery_publisher(source)
     if not publisher:
         return False
-    return any(term in publisher for term in DEEP_DISCOVERY_TRUSTED_LOWER)
+    return DEEP_DISCOVERY_TRUSTED_MATCHER(publisher)
 
 
 def is_thin_analytical_news(item):
     """Specialized news/event blurbs that look topical but are not deep analysis."""
+    if is_incident_report_about_research(item):
+        return True
     title = item_title_text(item)
     text = item_content_text(item)
     if any(term in title for term in STRICT_DEEP_FORMAT_LOWER):
@@ -8160,6 +8664,43 @@ def is_thin_analytical_news(item):
         if not (strong_enough or explanatory_enough or structural_enough):
             return True
     return False
+
+
+def is_incident_report_about_research(item):
+    """A police investigation or news citing a study is not the research itself."""
+    source = item.get('source', '')
+    if (
+        is_academic_item(item)
+        or item.get('source_type') == 'institution_publication'
+        or source in (set(PDF_REPORT_SOURCES) | REPORT_API_SOURCE_NAMES)
+    ):
+        return False
+    title = item_title_text(item)
+    police_incident = re.search(
+        r'\bpolice\b.{0,70}\b(?:launch|open|begin)\w*\b.{0,40}\binvestigation\b|'
+        r'полици\w*.{0,70}(?:расследован|уголовн)|警方.{0,30}(?:调查|立案)',
+        title,
+    )
+    cited_study_incident = (
+        re.search(r'\b(?:study|report)\b|исследован|研究|报告', title)
+        and re.search(
+            r'\b(?:hackers?|cyberattack)\b.{0,60}\b(?:attack\w*|hit|hack\w*)\b|'
+            r'хакер\w*.{0,60}атакова\w*|黑客.{0,30}攻击',
+            title,
+        )
+    )
+    research_release = re.search(
+        r'\b(?:study|report|assessment)\s+(?:identifies|finds|shows|reveals|warns|says)\b|'
+        r'\b(?:delivers?|releases?|publishes?|presents?)\s+(?:a |new |the )*(?:study|report|assessment)\b',
+        title,
+    )
+    own_analysis = (
+        int(item.get('word_count', 0) or 0) >= 900
+        and re.search(r'\b(?:analysis|why|how|implications)\b', title)
+        and int(item.get('research_score', 0) or 0) >= 2
+    )
+    return bool(police_incident or cited_study_incident or (research_release and not own_analysis))
+
 
 def has_original_depth_evidence(item):
     """Require substantive page evidence before treating a discovery as research."""
@@ -8969,6 +9510,10 @@ SINO_WATCH_CHINA_TERMS = [
 ]
 SINO_WATCH_CHINA_LOWER = [term.lower() for term in SINO_WATCH_CHINA_TERMS]
 SINO_WATCH_CHINA_EXACT_TERMS = {'чин'}
+# These stems hide inside unrelated words: Turkmen "üçin" (for), Turkish
+# "için yatırım" (for investment), Tajik "пахтачинӣ" (cotton picking).
+# They must start a word but may take suffixes such as "Çin'in" or "çinliler".
+SINO_WATCH_CHINA_WORD_START_TERMS = {'çin', 'çinli', 'çin şirket', 'çin yatır', 'чинӣ'}
 
 SINO_WATCH_DISPUTE_TERMS = [
     'protest', 'protests', 'protested', 'opposition', 'backlash', 'controversy',
@@ -9004,7 +9549,7 @@ SINO_WATCH_DISPUTE_TERMS = [
     'korrupsiýa', 'hapalanma', 'ekologiýa', 'ýer', 'göçürmek', 'zähmet dawasy',
     'gözegçilik', 'boýkot',
 ]
-SINO_WATCH_DISPUTE_LOWER = [term.lower() for term in SINO_WATCH_DISPUTE_TERMS]
+SINO_WATCH_DISPUTE_LOWER = with_apostrophe_variants([term.lower() for term in SINO_WATCH_DISPUTE_TERMS])
 
 SINO_WATCH_NEGATIVE_TERMS = [
     'protest', 'backlash', 'controversy', 'dispute', 'conflict', 'criticism',
@@ -9023,7 +9568,7 @@ SINO_WATCH_NEGATIVE_TERMS = [
     'расследован', 'коррупц', 'мошеннич', 'загрязнен', 'переселен',
     'трудов', 'слежк', 'бойкот', 'недовольств', 'нарушен прав', 'санкц',
     'авари', 'долгов', 'эксплуатац', 'репресс', 'задержан', 'притеснен',
-    'дискримин',
+    'дискримин', 'нелегал', 'незаконн', 'наказан', 'жалоб',
     'наразылық', 'қарсылық', 'дау', 'жанжал', 'сын', 'айыптау', 'тергеу',
     'жемқорлық', 'ластану', 'қоныс аудару', 'еңбек дауы', 'бақылау', 'бойкот',
     'нааразычылык', 'каршылык', 'талаш', 'чыр', 'айып', 'иликтөө',
@@ -9035,10 +9580,21 @@ SINO_WATCH_NEGATIVE_TERMS = [
     'nägilelik', 'garşylyk', 'jedel', 'dawa', 'tankyt', 'aýyplama', 'derňew',
     'korrupsiýa', 'hapalanma', 'göçürmek', 'zähmet dawasy', 'gözegçilik',
 ]
-SINO_WATCH_NEGATIVE_LOWER = [term.lower() for term in SINO_WATCH_NEGATIVE_TERMS]
+SINO_WATCH_NEGATIVE_LOWER = with_apostrophe_variants([term.lower() for term in SINO_WATCH_NEGATIVE_TERMS])
 SINO_WATCH_NEGATIVE_EXACT_TERMS = {
     'сын', 'дау', 'чыр', 'айып', 'сот', 'суд', 'спор',
 }
+# "Сброс" alone also means a price cut or a reset. It counts as a negative
+# signal only next to water, waste or river words ("сброс шахтных вод в реку").
+SINO_WATCH_DISCHARGE_RE = re.compile(r'(?<!\w)сброс', re.UNICODE)
+SINO_WATCH_DISCHARGE_CONTEXT_RE = re.compile(
+    r'(?<!\w)(?:'
+    r'вод(?:а|ы|у|ой|е|ам|ами|ах)?(?!\w)'
+    r'|рек(?:а|и|е|у|ой|ам|ами|ах)?(?!\w)'
+    r'|сточн|шахтн|отход|речк|озер|водоем|водоём'
+    r')',
+    re.UNICODE,
+)
 
 SINO_WATCH_POSITIVE_ONLY_TERMS = [
     'cooperation', 'cooperate', 'partnership', 'strengthen ties', 'closer ties',
@@ -9055,11 +9611,13 @@ SINO_WATCH_POSITIVE_ONLY_TERMS = [
 ]
 SINO_WATCH_POSITIVE_ONLY_LOWER = [term.lower() for term in SINO_WATCH_POSITIVE_ONLY_TERMS]
 
-def sino_watch_term_spans(text, term, exact_unicode=False):
+def sino_watch_term_spans(text, term, exact_unicode=False, word_start=False):
     if re.fullmatch(r'[a-z0-9][a-z0-9 -]*', term):
         pattern = r'(?<![a-z0-9])' + re.escape(term) + r'(?![a-z0-9])'
     elif exact_unicode:
         pattern = r'(?<!\w)' + re.escape(term) + r'(?!\w)'
+    elif word_start:
+        pattern = r'(?<!\w)' + re.escape(term)
     else:
         pattern = re.escape(term)
     return list(re.finditer(pattern, text, flags=re.UNICODE))
@@ -9072,6 +9630,7 @@ def sino_watch_negative_terms_near_china(item, radius=260):
             text,
             term,
             exact_unicode=term in SINO_WATCH_CHINA_EXACT_TERMS,
+            word_start=term in SINO_WATCH_CHINA_WORD_START_TERMS,
         ))
     if not china_spans:
         return set()
@@ -9085,7 +9644,30 @@ def sino_watch_negative_terms_near_china(item, radius=260):
                 exact_unicode=term in SINO_WATCH_NEGATIVE_EXACT_TERMS,
             ):
                 matched.add(term)
+        if SINO_WATCH_DISCHARGE_RE.search(window) and SINO_WATCH_DISCHARGE_CONTEXT_RE.search(window):
+            matched.add('сброс')
     return matched
+
+
+def sino_watch_event_evidence(item):
+    """Conservative sentence evidence, not a claim of semantic verification."""
+    evidence = []
+    # A URL or adjacent headline is not evidence of an event relationship.
+    incidental_travel = re.compile(
+        r'(?:travell?ing|going|en route|flight|flying)\s+(?:to|via)\s+china\b|'
+        r'(?:前往|飞往|途经|赴)中国|'
+        r'қытайға\s+(?:бара|ұшып|барар)|'
+        r'(?:летевш\w*|направля\w*)\s+в\s+китай', re.I,
+    )
+    for field in ('title', 'summary'):
+        for sentence in re.split(r'(?<=[.!?。！？])\s+|[。！？|｜\n]', item.get(field, '') or ''):
+            sentence = clean_text(sentence)
+            if not sentence:
+                continue
+            relevant = incidental_travel.sub('', sentence)
+            if sino_watch_negative_terms_near_china({'summary': relevant, 'title': '', 'link': ''}):
+                evidence.append(sentence)
+    return list(dict.fromkeys(evidence))[:3]
 
 def sino_watch_is_positive_only(item):
     text = item_content_text(item)
@@ -9116,23 +9698,137 @@ SINO_WATCH_CATEGORY_RULES = [
     ('抗议、抵制与政治叙事', ['protest', 'opposition', 'backlash', 'boycott', 'resentment', '抗议', '反对', '抵制', '不满', '反华', 'протест', 'оппозици', 'бойкот', 'недовольств', 'protesto', 'muhalefet', 'boykot']),
 ]
 
+# Sino-watch title-level anchors. Google News items carry only a headline, and
+# Kazakh outlets often name only the oblast or city ("в реку ВКО", "завод в
+# Актобе"). These stay out of the shared anchor table, so the main digest's
+# relevance rules do not change.
+SINO_WATCH_KZ_OBLAST_ABBR_RE = re.compile(r'(?<!\w)(?:ВКО|СКО|ЗКО|ШҚО|СҚО|БҚО)(?!\w)', re.UNICODE)
+# Russian "ВКО" also means aerospace defence and "СКО" standard deviation.
+SINO_WATCH_KZ_OBLAST_ABBR_EXCLUDE = [
+    'воздушно-космическ', 'противовоздушн', 'пво', 'оборон', 'ракет', 'среднеквадрат',
+]
+# Oblasts, oblast centres and large cities. Left out on purpose: Семей
+# (genitive plural of "семья"), Орал/Уральск (Russian Ural), Петропавловск
+# (Kamchatka), Туркестан ("East Turkestan") and Kazakh "Ақтау" (also a verb).
+# Kyrgyz "тараза" and Kazakh "таразы" mean "scales"; "қорғасын" means lead.
+# Karaganda: Kyrgyz "караганда" ("маалыматка караганда", according to) and
+# Kazakh "қарағанда" (compared to) are verb forms, and the bare "караганды" /
+# "қарағанды" can be participles. Only unambiguous case forms match here; the
+# bare nominative is checked with its capital letter in
+# SINO_WATCH_KZ_CASED_PLACE_RE.
+SINO_WATCH_KZ_PLACE_RE = re.compile(
+    r'(?<!\w)(?:'
+    r'усть-каменогорск|өскемен|павлодар|караганд(?:е|у|ой|инск\w*|инц\w*)(?!\w)|'
+    r'қарағанды(?:да|дағы|ға|дан|ның|ны|лық\w*)(?!\w)|актобе|ақтөбе|актюбинск|'
+    r'атырау|актау|мангист|маңғыст|шымкент|тараз(?![аы])|кызылорд|қызылорда|'
+    r'костанай|қостанай|кокшетау|көкшетау|акмолинск|ақмола|алматинск|жамбыл|'
+    r'жетысу|жетісу|талдыкорган|талдықорған|экибастуз|екібастұз|жезказган|жезқазған|'
+    r'улытау|ұлытау|конаев|қонаев|семипалатинск|темиртау|теміртау|жанаозен|жаңаөзен|'
+    r'хоргос|қорғас(?!ын)|балхаш|балқаш'
+    r')'
+    r'|(?<![a-z0-9])(?:'
+    r'ust-kamenogorsk|oskemen|pavlodar|karaganda|karagandy|qaraghandy|aktobe|aqtobe|'
+    r'atyrau|aktau|aqtau|mangystau|mangistau|shymkent|taraz|kyzylorda|qyzylorda|'
+    r'kostanay|qostanay|kokshetau|akmola|aqmola|zhambyl|jambyl|zhetysu|taldykorgan|'
+    r'ekibastuz|zhezkazgan|ulytau|konaev|temirtau|zhanaozen|khorgos|balkhash|'
+    r'semipalatinsk|semey|petropavl'
+    r')(?![a-z0-9])',
+    re.UNICODE,
+)
+# Runs on the original-case text. The verb forms above are lowercase and
+# follow their complement, so they do not open a headline.
+SINO_WATCH_KZ_CASED_PLACE_RE = re.compile(r'(?<!\w)(?:Караганд[аы]|Қарағанды)(?!\w)', re.UNICODE)
+# "Central Asia" in Russian (including the older "Средняя Азия"), Kazakh,
+# Uzbek, Kyrgyz, Tajik, Turkmen and Turkish.
+SINO_WATCH_CA_REGION_RE = re.compile(
+    r'(?<!\w)(?:'
+    r'центральн(?:ая|ой|ую|ою)\s+ази|центральноазиатск|центрально-азиатск|'
+    r'средн(?:яя|ей|юю)\s+ази|среднеазиатск|'
+    r'орталық\s+азия|markaziy\s+osiyo|марказий\s+осиё|борбордук\s+азия|'
+    r'осиёи\s+марказӣ|merkezi\s+aziýa|orta\s+asya'
+    r')',
+    re.UNICODE,
+)
+# English and Uzbek Latin anchors may carry suffixes in headlines ("Central
+# Asian", "Kazakhstani", "Toshkentda") but must start a word. "titr" stays a
+# whole word because of "titration".
+SINO_WATCH_CA_ANCHOR_WHOLE_WORD = {'titr'}
+
+def _sino_watch_ca_anchor_matcher(term):
+    if re.fullmatch(r'[a-z0-9][a-z0-9 -]*', term):
+        pattern = r'(?<![a-z0-9])' + re.escape(term)
+        if term in SINO_WATCH_CA_ANCHOR_WHOLE_WORD:
+            pattern += r'(?![a-z0-9])'
+        return re.compile(pattern).search
+    return lambda text, term=term: term in text
+
+# Turkish and Turkmen country names. Turkmen outlets write "Türkmenistan",
+# which the shared table lacks (it has the Turkmen forms of the other four
+# countries), so their own-country stories looked label-only. CORE_CA_TERMS
+# already lists these names; they stay out of the shared strong-anchor table
+# so the main digest's rules do not change.
+SINO_WATCH_TURKIC_COUNTRY_TERMS = ['türkmenistan', 'kazakistan', 'kırgızistan', 'özbekistan', 'tacikistan']
+
+SINO_WATCH_CA_ANCHOR_MATCHERS = [
+    _sino_watch_ca_anchor_matcher(term)
+    for term in STRONG_CA_ANCHOR_LOWER + SINO_WATCH_TURKIC_COUNTRY_TERMS
+]
+
+def sino_watch_central_asia_hits(content, raw_text=''):
+    """Count Central Asia anchors for the sino-watch signal check.
+
+    content is the lowercased item text; raw_text keeps the original case for
+    the oblast abbreviations and the bare Karaganda nominative, which are only
+    distinctive with their capital letters.
+    """
+    hits = sum(1 for matcher in SINO_WATCH_CA_ANCHOR_MATCHERS if matcher(content))
+    if CA_ANCHOR_OSH_RE.search(content):
+        hits += 1
+    if SINO_WATCH_CA_REGION_RE.search(content):
+        hits += 1
+    if SINO_WATCH_KZ_PLACE_RE.search(content) or (
+        raw_text and SINO_WATCH_KZ_CASED_PLACE_RE.search(raw_text)
+    ):
+        hits += 1
+    if (
+        raw_text
+        and SINO_WATCH_KZ_OBLAST_ABBR_RE.search(raw_text)
+        and not any(term in content for term in SINO_WATCH_KZ_OBLAST_ABBR_EXCLUDE)
+    ):
+        hits += 1
+    return hits
+
 
 def sino_watch_signal_counts(item):
     content = item_content_text(item)
+    raw_text = strip_source_boilerplate(item.get('title', '') + ' ' + item.get('summary', ''))
+    # body_central_asia counts anchors in the item text only. central_asia also
+    # counts the country label of a local source head, which proves where the
+    # outlet is based but not that the story concerns Central Asia.
+    body_central_asia = sino_watch_central_asia_hits(content, raw_text)
+    central_asia = body_central_asia
     if item.get('source_type') == 'sino_watch_local':
         local_meta = sino_watch_local_meta(item.get('source', ''))
-        content = (content + ' ' + clean_text(local_meta.get('country', ''))).lower()
+        label = clean_text(local_meta.get('country', '')).lower()
+        if label:
+            central_asia = sino_watch_central_asia_hits(content + ' ' + label, raw_text)
     china_terms = [
         term for term in SINO_WATCH_CHINA_LOWER
         if term not in SINO_WATCH_CHINA_EXACT_TERMS
+        and term not in SINO_WATCH_CHINA_WORD_START_TERMS
     ]
     exact_china_hits = sum(
         1 for term in SINO_WATCH_CHINA_EXACT_TERMS
         if re.search(r'(?<!\w)' + re.escape(term) + r'(?!\w)', content, flags=re.UNICODE)
     )
+    word_start_china_hits = sum(
+        1 for term in SINO_WATCH_CHINA_WORD_START_TERMS
+        if sino_watch_term_spans(content, term, word_start=True)
+    )
     return {
-        'china': count_terms(content, china_terms) + exact_china_hits,
-        'central_asia': count_terms(content, STRONG_CA_ANCHOR_LOWER),
+        'china': count_terms(content, china_terms) + exact_china_hits + word_start_china_hits,
+        'central_asia': central_asia,
+        'body_central_asia': body_central_asia,
         'dispute': count_terms(content, SINO_WATCH_DISPUTE_LOWER),
         'negative': len(sino_watch_negative_terms_near_china(item)),
         'depth': count_terms(content, SINO_WATCH_DEPTH_LOWER),
@@ -9282,45 +9978,7 @@ def sino_watch_basic_candidate(item):
 
 
 def is_sino_watch_candidate(item):
-    if not item or is_sino_watch_source_excluded(item):
-        return False
-    if not is_sino_watch_recent_item(item) or not has_verifiable_publication_time(item):
-        return False
-    if is_generic_item(item) or is_public_low_value(item) or is_news_aggregation_item(item):
-        return False
-    if is_event_or_conference_announcement(item):
-        return False
-    if sino_watch_is_positive_only(item):
-        return False
-    if is_official_activity_news(item) and not is_report_grade_item(item):
-        return False
-    signals = sino_watch_signal_counts(item)
-    if signals['china'] < 1 or signals['central_asia'] < 1 or signals['negative'] < 1:
-        return False
-    publisher = clean_text(item.get('publisher', '') or item.get('source', '')).lower()
-    trusted_source = (
-        int(item.get('source_tier', 3) or 3) <= 2
-        or any(term in publisher for term in SINO_WATCH_TRUSTED_PUBLISHER_LOWER)
-    )
-    if not trusted_source:
-        return False
-    summary_len = len(clean_text(item.get('summary', '')))
-    has_depth_evidence = (
-        signals['depth'] >= 1
-        or is_report_grade_item(item)
-        or item.get('source_type') == 'academic_paper'
-        or int(item.get('word_count', 0) or 0) >= 600
-        or summary_len >= 180
-    )
-    if not has_depth_evidence:
-        return False
-    if is_public_simple_news(item) and not (
-        is_report_grade_item(item)
-        or int(item.get('word_count', 0) or 0) >= 900
-        or summary_len >= 240
-    ):
-        return False
-    return True
+    return bool(item) and not sino_watch_rejection_reason(item)
 
 
 def sino_watch_rejection_reason(item):
@@ -9339,30 +9997,37 @@ def sino_watch_rejection_reason(item):
     signals = sino_watch_signal_counts(item)
     if signals['china'] < 1 or signals['central_asia'] < 1 or signals['negative'] < 1:
         return '三项核心信号不完整'
+    if not sino_watch_event_evidence(item):
+        return '缺少中国因素与争议关联的证据句'
+    if signals['body_central_asia'] < 1:
+        return '中亚关联仅凭来源所在国判断'
     publisher = clean_text(item.get('publisher', '') or item.get('source', '')).lower()
     trusted_source = (
         int(item.get('source_tier', 3) or 3) <= 2
-        or any(term in publisher for term in SINO_WATCH_TRUSTED_PUBLISHER_LOWER)
+        or SINO_WATCH_TRUSTED_MATCHER(publisher)
     )
     if not trusted_source:
         return '来源信誉不足'
-    summary_len = len(clean_text(item.get('summary', '')))
     has_depth_evidence = (
-        signals['depth'] >= 1
+        (signals['depth'] >= 1 and int(item.get('word_count', 0) or 0) >= 300)
         or is_report_grade_item(item)
         or item.get('source_type') == 'academic_paper'
         or int(item.get('word_count', 0) or 0) >= 600
-        or summary_len >= 180
     )
     if not has_depth_evidence:
         return '原文深度证据不足'
     if is_public_simple_news(item) and not (
         is_report_grade_item(item)
         or int(item.get('word_count', 0) or 0) >= 900
-        or summary_len >= 240
     ):
         return '普通新闻而非深度材料'
     return ''
+
+
+SINO_WATCH_LEAD_ALLOWED_REASONS = {
+    '中亚关联仅凭来源所在国判断', '来源信誉不足',
+    '原文深度证据不足', '普通新闻而非深度材料',
+}
 
 
 def sino_watch_score(item):
@@ -9511,9 +10176,6 @@ def make_sino_watch_record(item, rank):
     title = clean_title(item.get('title', ''))
     title_cn = item_title_cn(item)
     summary = item_summary_cn(item, 240)
-    raw_summary = clean_text(item.get('summary', ''))
-    if not summary and raw_summary and not summary_context_mismatch(title, raw_summary):
-        summary = trim_text(translate_text(raw_summary), 240)
     signals = sino_watch_signal_counts(item)
     return {
         'rank': rank,
@@ -9529,6 +10191,7 @@ def make_sino_watch_record(item, rank):
         'summary_cn': summary,
         'research_note': sino_watch_research_note(item),
         'signals': signals,
+        'event_evidence': sino_watch_event_evidence(item),
         'source_tier': int(item.get('source_tier', 3) or 3),
         'word_count': int(item.get('word_count', 0) or 0),
     }
@@ -9580,7 +10243,7 @@ def write_sino_watch_outputs(items, stats):
         '## 自动排查统计',
         '',
         '- 监测查询返回：' + str(stats.get('fetched', 0)) + ' 条；同时命中中国因素、中亚关联和明确负面/争议信号：' + str(stats.get('signal_pass', 0)) + ' 条。',
-        '- 原文富集候选：' + str(stats.get('prefiltered', 0)) + ' 条；通过来源与深度门槛：' + str(stats.get('quality_pass', 0)) + ' 条；跨日重复排除：' + str(stats.get('history_skipped', 0)) + ' 条；本轮重复排除：' + str(stats.get('same_run_skipped', 0)) + ' 条。',
+        '- 基础预筛通过：' + str(stats.get('prefiltered', 0)) + ' 条；通过来源与深度门槛：' + str(stats.get('quality_pass', 0)) + ' 条；跨日重复排除：' + str(stats.get('history_skipped', 0)) + ' 条；本轮重复排除：' + str(stats.get('same_run_skipped', 0)) + ' 条。',
         '- 今日录入档案：' + str(len(records)) + ' 条；“0 条”表示没有新增达到门槛的线索，不表示没有抓取内容。',
         '',
         '本文件不进入公众号版主简报；主简报仍然只收录深度报告、政策分析、长篇调查和高质量学术成果。',
@@ -9640,7 +10303,7 @@ def write_sino_watch_lead_outputs(items, stats):
         '',
         '说明：本文件保存已经同时出现中国因素、中亚关联和明确负面/争议信号，但尚未通过严格涉华专题档案门槛的线索。它用于扩大观察面和后续核验，不把单一来源、普通新闻或机器识别结果当作事实。',
         '',
-        '**与严格档案的区别**：严格档案要求来源信誉、原文深度和研究价值同时达标；本线索池允许暂时保留来源信誉不足、深度证据不足或普通新闻体裁的材料，但仍排除社交平台碎片、正面合作稿、明显聚合内容和无法确认日期的条目。',
+        '**与严格档案的区别**：严格档案要求来源信誉、原文深度和研究价值同时达标，且正文本身须出现中亚地名、国名或人物；本线索池允许暂时保留来源信誉不足、深度证据不足、普通新闻体裁，或中亚关联只来自本土来源所在国的材料，但仍排除社交平台碎片、正面合作稿、明显聚合内容和无法确认日期的条目。',
         '',
         '## 今日新增线索',
         '',
@@ -9667,6 +10330,10 @@ def write_sino_watch_lead_outputs(items, stats):
         '- 同时命中中国因素、中亚关联和负面/争议信号：' + str(stats.get('signal_pass', 0)) + ' 条。',
         '- 进入宽口径候选：' + str(stats.get('prefiltered', 0)) + ' 条；跨日重复排除：' + str(stats.get('history_skipped', 0)) + ' 条；本轮重复排除：' + str(stats.get('same_run_skipped', 0)) + ' 条。',
         '- 今日新增待核验线索：' + str(len(records)) + ' 条。',
+        '- 最终复核排除：' + ('；'.join(
+            str(reason) + ' ' + str(count) + ' 条'
+            for reason, count in sorted((stats.get('final_gate_excluded') or {}).items())
+        ) or '0 条') + '。',
         '- 严格门槛未通过原因：' + ('；'.join(
             str(key) + ' ' + str(value) + ' 条'
             for key, value in sorted((stats.get('rejection_reasons') or {}).items(), key=lambda pair: (-pair[1], pair[0]))
@@ -9699,6 +10366,8 @@ def run_sino_watch_pipeline(raw_items):
         'same_run_skipped': 0,
         'selected': 0,
         'rejection_reasons': {},
+        'final_gate_excluded': {},
+        'rejected_samples': [],
     }
     history = prune_sino_watch_history(load_sino_watch_history())
     prior_keys = sino_watch_prior_keys(history)
@@ -9800,7 +10469,21 @@ def run_sino_watch_pipeline(raw_items):
         rejection_reason = sino_watch_rejection_reason(item)
         if not rejection_reason:
             continue
+        if (not sino_watch_basic_candidate(item)
+                or rejection_reason not in SINO_WATCH_LEAD_ALLOWED_REASONS):
+            excluded = lead_stats['final_gate_excluded']
+            excluded[rejection_reason] = excluded.get(rejection_reason, 0) + 1
+            if len(lead_stats['rejected_samples']) < 5:
+                lead_stats['rejected_samples'].append({
+                    'title': clean_title(item.get('title', '')), 'link': item.get('link', ''),
+                    'source': item.get('source', ''),
+                    'reason': rejection_reason, 'signals': sino_watch_signal_counts(item),
+                })
+            continue
         keys = sino_watch_history_keys(item)
+        if keys & lead_prior_keys:
+            lead_stats['history_skipped'] += 1
+            continue
         if keys & selected_keys:
             continue
         if keys & lead_final_keys:
@@ -9849,11 +10532,25 @@ def categorize_item(item):
 def clean_title(title):
     return clean_text((title or '').replace('#', '')).strip()
 
+def is_report_grade_institution_item(item):
+    return item.get('source_type') == 'institution_publication' and is_report_grade_item(item)
+
+def is_long_institution_report(item):
+    """Report-grade institution output whose measured length supports "long-form"."""
+    if not is_report_grade_institution_item(item):
+        return False
+    word_count = int(item.get('word_count', 0) or 0)
+    # Unknown length keeps the established label; a measured short page does not.
+    return word_count == 0 or word_count >= 600
+
 def reading_note(item):
     tags = tag_item(item)
     source = item.get('source', '')
-    if item.get('source_type') == 'institution_publication' and is_report_grade_item(item):
-        return '权威机构长篇研究报告，适合用于专题研判、制度比较与背景核验。'
+    if is_report_grade_institution_item(item):
+        if is_long_institution_report(item):
+            return '权威机构长篇研究报告，适合用于专题研判、制度比较与背景核验。'
+        # Short measured pages keep the institution label without the length claim.
+        return '权威机构研究出版物，适合用于专题研判与背景核验。'
     if source in ACADEMIC_SOURCE_NAMES or item.get('academic_quality'):
         venue = clean_text(item.get('academic_venue', ''))
         if venue:
@@ -9936,6 +10633,52 @@ def trim_text(text, max_len=180):
             return text[:boundary].strip()
     return text[:max_len].rstrip(' ，,。！？!?.;；') + '……'
 
+def trailing_publisher_names(item):
+    """Publisher labels that aggregators append to headlines, longest first."""
+    raw_names = [clean_text(item.get('publisher', ''))]
+    source = clean_text(item.get('source', ''))
+    if '｜' in source:
+        raw_names.append(source.split('｜', 1)[1])
+    names = set()
+    for raw in raw_names:
+        name = raw.strip(' —–-|')
+        if not name:
+            continue
+        names.add(name)
+        head = name.split('|', 1)[0].strip(' —–-')
+        if head:
+            names.add(head)
+    return sorted((name for name in names if len(name) >= 3), key=len, reverse=True)
+
+def strip_trailing_publisher_name(title, item):
+    """Remove " - Publisher" tails (repeated ones included) from display titles."""
+    names = trailing_publisher_names(item)
+    if not names:
+        return title
+    alternatives = '|'.join(r'\s+'.join(map(re.escape, name.split())) for name in names)
+    pattern = re.compile(r'\s*[-–—|]\s*(?:' + alternatives + r')\s*[-–—|]?\s*$', re.I)
+    stripped = title
+    for _ in range(4):
+        candidate = pattern.sub('', stripped).strip()
+        if candidate == stripped:
+            break
+        stripped = candidate
+    # A headline that is mostly the publisher name is kept as delivered.
+    return stripped if len(stripped) >= 15 else title
+
+def translate_item_text(text, item):
+    hint = item.get('language', '') or item.get('local_language', '') or sino_watch_local_meta(item.get('source', '')).get('language', '')
+    if hint:
+        return translate_text(text, source_lang=hint)
+    return translate_text(text)
+
+
+def verified_chinese_display(translated, original, label):
+    if detect_lang(original) == 'zh' or looks_translated(translated, original):
+        return translated
+    return '【中文' + label + '待核验】' + original
+
+
 def item_title_cn(item):
     title = clean_title(item.get('title', ''))
     title = re.sub(
@@ -9947,6 +10690,7 @@ def item_title_cn(item):
         title,
         flags=re.I,
     ).strip()
+    title = strip_trailing_publisher_name(title, item)
     # Keep document type in the metadata fields, not as stray English in the
     # Chinese display title.
     title = re.sub(r'\s*[-–—|]\s*(?:OpEd|Analysis)\s*$', '', title, flags=re.I).strip()
@@ -9970,6 +10714,8 @@ def item_title_cn(item):
         'цикл в новых декорациях. как изменился узбекистан за 10 лет без каримова': '新场景下的循环：没有卡里莫夫的十年，乌兹别克斯坦发生了什么变化',
         'неуслышанные: проблема равного доступа к образованию детей с нарушением слуха в школах казахстана и узбекистана': '未被听见：哈萨克斯坦和乌兹别克斯坦听障儿童的平等受教育问题',
         'aitys(h) as a form of civic activism in kazakhstan and kyrgyzstan': '阿依特斯诗歌对唱：哈萨克斯坦和吉尔吉斯斯坦的公民行动形式',
+        'informal civil society initiatives in non-western societies: the mahallas of uzbekistan': '非西方社会的非正式公民社会实践：乌兹别克斯坦的马哈拉社区',
+        'informal civil society initiatives in non-western societies: mahallas in uzbekistan': '非西方社会的非正式公民社会实践：乌兹别克斯坦的马哈拉社区',
         'afghanistan critical minerals: can central asia help unlock them?': '阿富汗关键矿产：中亚能否帮助释放其开发潜力？',
         'trans-caspian fiber optic cable - unpacked': '跨里海光纤电缆：进展、影响与待解问题',
         '“a fourth political reset?”: an interview with kyrgyz political scientist emil dzhuraev': '“第四次政治重置？”：专访吉尔吉斯斯坦政治学家埃米尔·朱拉耶夫',
@@ -9980,7 +10726,26 @@ def item_title_cn(item):
         "new oecd assessment reveals central asia's student performance": '经合组织最新评估揭示中亚学生学业表现',
         'why are egemen, qazaqstan tv, khabar a far more distant world than american magazine and french journalist for west kazakhs': '西哈萨克斯坦的信息距离：本国官方媒体为何不及欧美媒体贴近当地',
     }
-    return overrides.get(title_key, translate_text(title))
+    if title_key in overrides:
+        return overrides[title_key]
+    translated = normalize_research_translation(translate_item_text(title, item), title)
+    return verified_chinese_display(translated, title, '标题')
+
+# Astana Times cards (and reposts) open with "By <author> in <sections> on
+# <day> <Month> <year>"; translated, the sections read like magazine names.
+NEWS_CARD_BYLINE_RE = re.compile(
+    r"^By\s+[A-Z][\w.'\u2019 -]{1,60}?\s+in\s+.{1,90}?\s+on\s+\d{1,2}\s+"
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+    r"\s+20\d{2}\s+"
+)
+
+def strip_news_card_byline(text):
+    """Drop a leading news-card byline before the display summary is translated."""
+    match = NEWS_CARD_BYLINE_RE.match(text or '')
+    if not match:
+        return text
+    rest = text[match.end():].strip()
+    return rest if len(rest) >= 40 else text
 
 def item_summary_cn(item, max_len=220):
     title_lowered = clean_title(item.get('title', '')).lower()
@@ -9990,14 +10755,23 @@ def item_summary_cn(item, max_len=220):
     ):
         return '报告聚焦中亚土地退化与气候压力，分析如何通过区域合作扩大基于自然的景观修复方案，特别是在共享流域和跨境生态廊道中提升社区、生态系统与基础设施韧性。'
     title = clean_title(item.get('title', ''))
-    raw_summary = clean_rss_summary_html(item.get('summary', ''))
+    raw_summary = strip_news_card_byline(clean_rss_summary_html(item.get('summary', '')))
+    if re.search(r'\b(?:Photo Credit|Image):', raw_summary):
+        raw_summary = normalize_summary_display_text(raw_summary, item)
     if summary_context_mismatch(title, raw_summary):
         return ''
+    abstract = ''
+    if is_academic_item(item):
+        abstract = clean_text(item.get('academic_abstract', ''))
+    elif item.get('source_type') == 'institution_publication':
+        abstract = clean_text(item.get('research_abstract', ''))
+    if abstract and not summary_context_mismatch(title, abstract):
+        raw_summary = research_abstract_excerpt(abstract)
     summary = normalize_summary_display_text(raw_summary, item)
     if not summary:
         # Last-resort clue from title framing, still better than empty.
         if any(term in title.lower() for term in ['analysis', 'expert views', 'report', 'study', 'brief']):
-            return trim_text('原文从分析/报告视角讨论：' + title, max_len)
+            return '原文摘要不足，中文摘要待核验。'
         return ''
     if title and summary.lower().startswith(title.lower()):
         summary = clean_text(summary[len(title):].lstrip(' :：-–—|'))
@@ -10013,20 +10787,21 @@ def item_summary_cn(item, max_len=220):
     # those verified Chinese abstracts instead of falling back to English during
     # offline re-screening. If no usable translation exists, translate the
     # cleaned text and apply the same cleanup again.
-    translated_raw = manual_summary_translation_override(raw_summary) or translate_text(raw_summary)
+    translated_raw = manual_summary_translation_override(raw_summary) or translate_item_text(raw_summary, item)
     translated = normalize_summary_display_text(translated_raw, item)
     if (
         not translated
         or (re.search(r'[A-Za-zА-Яа-я]', translated) and not re.search(r'[\u4e00-\u9fff]', translated))
     ) and summary != raw_summary:
         translated = normalize_summary_display_text(
-            manual_summary_translation_override(summary) or translate_text(summary),
+            manual_summary_translation_override(summary) or translate_item_text(summary, item),
             item,
         )
     # If translation collapses into title-like noise, keep a trimmed original excerpt.
     if translated and title and normalize_title_key(translated) == normalize_title_key(title):
         translated = summary
-    display = trim_text(translated or summary, max_len)
+    translated = normalize_research_translation(translated or summary, raw_summary)
+    display = trim_text(verified_chinese_display(translated, summary, '摘要'), max_len)
     if display and summary_needs_continuation_marker(raw_summary):
         if not display.endswith(('……', '…', '...')) and not summary_has_terminal_punctuation(display):
             display = display.rstrip(' ，,。！？!?;；:：') + '……'
@@ -10060,8 +10835,34 @@ def research_value_for_item(item):
     tags = item_public_tags(item)
     priority_topics = item.get('priority_topics', [])
     title_surface = item_title_text(item).lower()
-    if item.get('source_type') == 'institution_publication' and is_report_grade_item(item):
-        return '提供权威机构的长篇、结构性证据，可用于专题研判、制度比较并核验跨领域判断。'
+    content = item_content_text(item)
+    mechanism = mechanism_reading_for_item(item)
+    if mechanism:
+        return (
+            '可围绕“' + mechanism['reading_question'] +
+            '”阅读作者解释，注意证据与案例边界；对华合作含义须另行核验。'
+        )
+    if any(term in content for term in ['mahalla', 'махалл', '马哈拉']):
+        return '从马哈拉社区切入，观察非正式互助、地方治理与国家制度的关系。'
+    if (
+        any(term in content for term in ['kinship', 'zhuz', '亲缘网络'])
+        or (
+            re.search(r'\blineage\b', content)
+            and re.search(r'\b(?:clan|tribal|dynastic)\b', content)
+        )
+    ):
+        return '可围绕亲缘网络、地方权威与资源分配提出研究问题，须区分具体案例与全国性判断。'
+    if 'aitys' in content and 'civic activism' in content:
+        return '将诗歌对唱与公民表达联系起来，提供理解非正式公共空间的文化切口。'
+    if 'islamic civil society' in content:
+        return '可考察宗教性互助组织如何参与公共服务，并与国家和世俗社会组织互动。'
+    if any(term in content for term in ['historical memory', 'historical narrative', '历史记忆']):
+        return '可比较历史叙事、国家认同与现实政治之间的联系，不能将官方叙事等同于社会共识。'
+    if is_report_grade_institution_item(item):
+        if is_long_institution_report(item):
+            return '提供权威机构的长篇、结构性证据，可用于专题研判、制度比较并核验跨领域判断。'
+        # Never fall through to topic blurbs, which match on a single keyword.
+        return '提供权威机构的研究观点，适合用于专题研判，并与其他来源交叉核验。'
     if any(term in title_surface for term in ['armed forces', 'military', 'defence', 'defense', 'security sector']):
         return '可用于比较中亚国家安全部门建设、军事能力调整与区域安全结构变化。'
     if '安全、防务与边境秩序' in priority_topics:
@@ -10087,7 +10888,8 @@ def research_value_for_item(item):
     if source in MEETING_MINUTES_SOURCES:
         return '会议纪要、新闻稿或多边机制材料，适合核对官方议程、合作措辞和机构间互动。'
     if source in ACADEMIC_SOURCE_NAMES:
-        return '近期学术论文线索，适合进入文献综述、理论框架更新和专题书目积累。'
+        prefix = '长期学术研究材料' if is_long_term_research_item(item) else '近期学术论文线索'
+        return prefix + '，适合进入文献综述、理论框架更新和专题书目积累。'
     if is_policy_data_item(item):
         return '适合用于核对官方政策口径、原始数据和机构表述，后续可作为报告写作的事实依据。'
     if is_deep_item(item) or is_strict_deep_public_item(item):
@@ -10408,6 +11210,24 @@ def item_time_status(item):
         return '近期研究'
     return '长期有效研究（首次收录）'
 
+def display_publication_date(item):
+    """Render a verified date in Chinese without adding precision the source lacks."""
+    published = clean_text(item.get('published', ''))
+    month_match = re.fullmatch(r'(20\d{2})-(0[1-9]|1[0-2])', published)
+    if month_match:
+        return month_match.group(1) + '年' + str(int(month_match.group(2))) + '月'
+    if re.fullmatch(r'20\d{2}', published):
+        return published + '年'
+    if clean_text(item.get('date_precision', '')).lower() == 'month':
+        return published
+    # Only reformat when the raw string itself states a year; never infer one.
+    if not re.search(r'(?<!\d)20\d{2}(?!\d)', published):
+        return published
+    parsed = parse_item_published_date({'published': published})
+    if not parsed:
+        return published
+    return f'{parsed.year}年{parsed.month}月{parsed.day}日'
+
 def append_research_link_item(lines, item, item_no):
     title = item_title_cn(item)
     source = item.get('source', '').strip()
@@ -10425,7 +11245,7 @@ def append_research_link_item(lines, item, item_no):
         source_line = source + '；刊物：' + clean_text(item.get('academic_venue', ''))
         lines.append('- 文献属性：' + source_line)
     elif item.get('source_type') == 'institution_publication':
-        institution = clean_text(item.get('institution', source))
+        institution = clean_text(item.get('institution', '') or source).strip(' —–-|') or source
         publication_kind = clean_text(item.get('institution_publication_kind', 'report'))
         kind_labels = {
             'research_analysis': '研究分析',
@@ -10440,13 +11260,16 @@ def append_research_link_item(lines, item, item_no):
         }
         lines.append('- 来源机构：' + institution)
         lines.append('- 文献类型：' + kind_labels.get(publication_kind.lower(), publication_kind or '研究出版物'))
+        if item.get('publication_authors'):
+            lines.append('- 作者：' + clean_text(item['publication_authors']))
     else:
         lines.append('- 文献属性：' + source_line)
     authors = clean_text(item.get('academic_authors', ''))
     if authors:
         lines.append('- 书目信息：' + authors + (('；DOI：' + doi) if doi else ''))
     if published:
-        lines.append('- 发布日期：' + published + '；' + item_time_status(item))
+        date_label = '发布年月' if item.get('date_precision') == 'month' else '发布日期'
+        lines.append('- ' + date_label + '：' + display_publication_date(item) + '；' + item_time_status(item))
     elif publication_year:
         lines.append('- 发布年份：' + str(publication_year) + '；' + item_time_status(item))
     if not doi and is_academic_item(item):
@@ -10593,7 +11416,7 @@ def append_public_conversion_item(lines, item, item_no):
     if summary:
         lines.append('- 内容线索：' + summary)
     if published:
-        lines.append('- 时间：' + published)
+        lines.append('- 时间：' + display_publication_date(item))
     lines.extend(item_link_lines(item, bullet=True))
     lines.append('')
 
@@ -10999,10 +11822,13 @@ def main():
     if ENABLE_SINO_WATCH:
         print('\n[1c/3] Fetching Sino-Central Asia controversy watch queries...')
         sino_watch_jobs = []
+        sino_watch_sources = sino_watch_scheduled_discovery_sources()
+        sino_watch_total = sum(len(urls) for urls in sino_watch_sources.values())
+        sino_watch_skipped = SINO_WATCH_TOTAL_TASKS - sino_watch_total
         with ThreadPoolExecutor(max_workers=6) as executor:
             future_map = {
                 executor.submit(fetch_feed, url, source_name, 'SINO_WATCH'): source_name
-                for source_name, urls in SINO_WATCH_DISCOVERY_SOURCES.items()
+                for source_name, urls in sino_watch_sources.items()
                 for url in urls
             }
             for future in as_completed(future_map):
@@ -11014,9 +11840,15 @@ def main():
             'label': '涉华议题研究监测查询',
             'kind': 'SINO_WATCH',
             'jobs': sino_watch_jobs,
-            'total': SINO_WATCH_TOTAL_TASKS,
+            'total': sino_watch_total,
+            'note': (
+                '五国本土语种查询 ' + str(sino_watch_skipped) + ' 条每周一运行，今日未运行'
+                if sino_watch_skipped else ''
+            ),
         })
-        print('  Sino-watch queries with items: ' + str(jobs_with_items(sino_watch_jobs)) + '/' + str(SINO_WATCH_TOTAL_TASKS))
+        print('  Sino-watch queries with items: ' + str(jobs_with_items(sino_watch_jobs)) + '/' + str(sino_watch_total))
+        if sino_watch_skipped:
+            print('  Local-language sino-watch queries run on Mondays; skipped today: ' + str(sino_watch_skipped))
 
         print('\n[1d/3] Fetching Central Asian local-language source-heads...')
         sino_local_jobs = []
@@ -11101,7 +11933,7 @@ def main():
         with ThreadPoolExecutor(max_workers=4) as executor:
             future_map = {
                 executor.submit(fetch_pdf_reports, sn, url, 'PDF_REPORT', prior_keys): sn
-                for sn, url in PDF_REPORT_SOURCES.items()
+                for sn, url in get_active_report_sources().items()
             }
             for future in as_completed(future_map):
                 sn = future_map[future]
@@ -11111,13 +11943,9 @@ def main():
         world_bank_items = fetch_world_bank_reports()
         all_items.extend(world_bank_items)
         pdf_report_jobs.append(('World Bank Documents & Reports API', len(world_bank_items)))
-        extra_source_jobs.append({
-            'label': 'PDF/报告源',
-            'kind': 'PDF_REPORT',
-            'jobs': pdf_report_jobs,
-            'total': len(PDF_REPORT_SOURCES) + len(REPORT_API_SOURCE_NAMES),
-        })
-        print('  PDF/report sources with items: ' + str(jobs_with_items(pdf_report_jobs)) + '/' + str(len(PDF_REPORT_SOURCES) + len(REPORT_API_SOURCE_NAMES)))
+        report_group = report_source_job_group(pdf_report_jobs)
+        extra_source_jobs.append(report_group)
+        print('  PDF/report direct channels with items: ' + str(jobs_with_items(pdf_report_jobs)) + '/' + str(report_group['total']))
 
         print('\n[2d2/3] Fetching national country-assessment pages...')
         country_assessment_records = country_assessment_seed_records()
@@ -11197,10 +12025,11 @@ def main():
                     note_academic_diag('errors')
                     record_source_warning('ACADEMIC', provider, query, exc)
                     items = []
-                all_items.extend(items)
                 academic_items.extend(items)
                 academic_jobs.append((provider + ': ' + query, len(items)))
         academic_task_total = len(academic_tasks)
+        academic_items = filter_academic_book_reviews(academic_items)
+        all_items.extend(academic_items)
         unseen_recent_academic = [
             item for item in academic_items
             if not (item_history_keys(item) & prior_keys)
@@ -11208,9 +12037,10 @@ def main():
         if not unseen_recent_academic:
             print('  No unseen recent academic paper; trying durable quality backfill...')
             backfill_items = fetch_durable_openalex_backfill(prior_keys)
+            academic_jobs.append(('OpenAlex-Durable-Backfill', len(backfill_items)))
+            backfill_items = filter_academic_book_reviews(backfill_items)
             all_items.extend(backfill_items)
             academic_items.extend(backfill_items)
-            academic_jobs.append(('OpenAlex-Durable-Backfill', len(backfill_items)))
             academic_task_total += 1
             print('  Durable academic backfill items: ' + str(len(backfill_items)))
         extra_source_jobs.append({
@@ -11222,7 +12052,7 @@ def main():
         print('  Quality academic searches with items: ' + str(jobs_with_items(academic_jobs)) + '/' + str(academic_task_total))
         print('  Academic gate diag: ' + ', '.join(
             key + '=' + str(ACADEMIC_FETCH_DIAG.get(key, 0))
-            for key in ['api_results', 'pass', 'venue_not_whitelist', 'abstract_short', 'no_ca_anchor', 'errors', 'api_429_retry', 'api_success_after_429', 'api_final_429']
+            for key in ['api_results', 'pass', 'venue_not_whitelist', 'abstract_short', 'no_ca_anchor', 'book_review', 'errors', 'api_429_retry', 'api_success_after_429', 'api_final_429']
         ))
 
     if ENABLE_SINO_WATCH:
@@ -11461,19 +12291,7 @@ def main():
             return 80
         return PRESTIGE.get(source, 0)
 
-    deduped.sort(key=lambda x: (
-        *same_day_anchor_sort_key(x),
-        -research_freshness_bucket(x),
-        -x.get('priority_score', 0),
-        -x.get('depth_score', 0),
-        -prestige_score(x),
-        -int(x.get('word_count', 0) or 0),
-        -x.get('kw_score', 0),
-        -published_ordinal(x),
-        clean_text(x.get('source', '')).lower(),
-        clean_text(x.get('title', '')).lower(),
-        normalize_history_link(x.get('link', '')).lower(),
-    ))
+    deduped.sort(key=lambda x: research_selection_sort_key(x, prestige_score(x)))
     all_deduped = deduped
     # Neg-tagged items: only keep if they still look like research-grade depth material.
     # Ordinary news with weak negative-keyword collisions must not enter internal as a dump.
@@ -11518,19 +12336,7 @@ def main():
 
     # Enrichment may change depth/research scores, so restore ranked order before
     # the final history and public gates.
-    all_deduped.sort(key=lambda x: (
-        *same_day_anchor_sort_key(x),
-        -research_freshness_bucket(x),
-        -x.get('priority_score', 0),
-        -x.get('depth_score', 0),
-        -prestige_score(x),
-        -int(x.get('word_count', 0) or 0),
-        -x.get('kw_score', 0),
-        -published_ordinal(x),
-        clean_text(x.get('source', '')).lower(),
-        clean_text(x.get('title', '')).lower(),
-        normalize_history_link(x.get('link', '')).lower(),
-    ))
+    all_deduped.sort(key=lambda x: research_selection_sort_key(x, prestige_score(x)))
 
     # Google News / aggregator links only reveal the original URL after resolve.
     # Re-run history dedupe so cross-publisher reposts (shared slug/title core) are caught.
@@ -11627,19 +12433,7 @@ def main():
     # Keep public pool within researcher reading budget (prefer 8-12, hard max 15).
     max_public_pool = max(TARGET_PUBLIC_RECOMMENDATIONS, MIN_PUBLIC_RECOMMENDATIONS)
     max_public_pool = min(15, max(max_public_pool, TARGET_PUBLIC_RECOMMENDATIONS))
-    deduped.sort(key=lambda x: (
-        *same_day_anchor_sort_key(x),
-        -research_freshness_bucket(x),
-        -x.get('priority_score', 0),
-        -x.get('depth_score', 0),
-        -prestige_score(x),
-        -int(x.get('word_count', 0) or 0),
-        -x.get('kw_score', 0),
-        -published_ordinal(x),
-        clean_text(x.get('source', '')).lower(),
-        clean_text(x.get('title', '')).lower(),
-        normalize_history_link(x.get('link', '')).lower(),
-    ))
+    deduped.sort(key=lambda x: research_selection_sort_key(x, prestige_score(x)))
     # Apply diversity while the wider eligible pool is still available. The old
     # code sliced top-12 first and only then applied source caps in the renderer.
     eligible_public_pool = list(deduped)
